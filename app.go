@@ -1802,7 +1802,7 @@ func (a *App) testFirecrawl(conn config.Connection) testResponse {
 
 	apiURL := conn.URL
 	if apiURL == "" {
-		apiURL = "https://api.firecrawl.dev"
+		apiURL = tools.FirecrawlDefaultURL
 	}
 	apiURL = strings.TrimRight(apiURL, "/")
 
@@ -1810,15 +1810,18 @@ func (a *App) testFirecrawl(conn config.Connection) testResponse {
 	if !ok {
 		return tunnelUnavailable(conn)
 	}
-	reqBody := strings.NewReader(`{"url":"https://example.com","formats":["markdown"],"onlyMainContent":true}`)
-	req, err := http.NewRequest(http.MethodPost, apiURL+"/v1/scrape", reqBody)
+	// The probe is a real scrape, billed like any other. No maxAge is sent:
+	// a cached copy of example.com proves URL and key just as well.
+	probeURL := apiURL + tools.FirecrawlProbePath
+	reqBody := strings.NewReader(`{"url":"https://example.com","formats":[{"type":"markdown"}],"onlyMainContent":true}`)
+	req, err := http.NewRequest(http.MethodPost, probeURL, reqBody)
 	if err != nil {
 		return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("Invalid URL: %v", err)}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+conn.Token)
 
-	testLog(conn.Name, "POST %s", apiURL+"/v1/scrape")
+	testLog(conn.Name, "POST %s", redactURL(probeURL))
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		testLog(conn.Name, "request failed: %v", err)
@@ -1827,10 +1830,8 @@ func (a *App) testFirecrawl(conn config.Connection) testResponse {
 	resp.Body.Close()
 	testLog(conn.Name, "HTTP %d", resp.StatusCode)
 
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired {
-		return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("Authentication failed (HTTP %d) — check your API key", resp.StatusCode)}
-	}
-	return testResponse{Connection: conn.Name, Connected: true, Message: fmt.Sprintf("Connected: Firecrawl API (HTTP %d)", resp.StatusCode)}
+	connected, message := tools.FirecrawlProbeResult(resp.StatusCode)
+	return testResponse{Connection: conn.Name, Connected: connected, Message: message}
 }
 
 func (a *App) testBrave(conn config.Connection) testResponse {
