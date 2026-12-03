@@ -309,7 +309,8 @@ monthly_limit = 2000
 
 ### Firecrawl
 
-Web scraping, searching, and crawling via the Firecrawl API.
+Web scraping, searching, and crawling via the Firecrawl API (v2 — Firecrawl
+shut v1 down on 2026-12-10; a self-hosted instance has to serve `/v2`).
 
 **Required fields**: `name`, `type`
 
@@ -327,12 +328,16 @@ type = "firecrawl"
 
 | Tool | Description |
 |------|-------------|
-| `{name}_scrape` | Scrape a URL and return clean markdown. Parameters: `url` (required), `formats`, `onlyMainContent`. |
-| `{name}_search` | Web search with full page content. Parameters: `query` (required), `limit` (default: 5). |
-| `{name}_crawl` | Start crawling from a URL. Parameters: `url` (required), `limit` (default: 10), `maxDepth` (default: 2). Returns job ID. |
-| `{name}_crawl_status` | Check crawl job status. Parameter: `id` (required). |
-| `{name}_map` | Discover URLs on a website. Parameter: `url` (required). |
+| `{name}_scrape` | Scrape a URL. Returns clean markdown; with any other format requested, the JSON response with one field per format. Parameters: `url` (required), `formats` (comma-separated: `markdown`, `summary`, `html`, `rawHtml`, `links`, `images`, `screenshot`, `screenshot@fullPage`; default: `markdown`), `onlyMainContent` (default: true), `maxAge` (accept a cached copy up to this many milliseconds old; default: 0, always scrape afresh). |
+| `{name}_search` | Web search with full page content. Results are in `data.web`. Parameters: `query` (required), `limit` (default: 5). |
+| `{name}_crawl` | Start crawling from a URL. Parameters: `url` (required), `limit` (default: 10), `maxDepth` (path segments below the starting URL; default: no depth limit). Returns job ID. |
+| `{name}_crawl_status` | Check crawl job status and retrieve the pages. Parameter: `id` (required). |
+| `{name}_map` | Discover URLs on a website. Returns links as objects with `url` and, where known, `title` and `description`. Parameter: `url` (required). |
 | `{name}_usage` | Show Firecrawl credit usage for the current billing period. |
+
+Scrape, search and crawl ask Firecrawl for the page as it is now (`maxAge` 0).
+Left to itself, API v2 answers from its cache when it holds a copy younger
+than two days; only `scrape` lets the caller opt into that.
 
 ### Hyperbrowser
 
