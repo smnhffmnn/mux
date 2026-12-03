@@ -1802,7 +1802,7 @@ func (a *App) testFirecrawl(conn config.Connection) testResponse {
 
 	apiURL := conn.URL
 	if apiURL == "" {
-		apiURL = "https://api.firecrawl.dev"
+		apiURL = tools.FirecrawlDefaultURL
 	}
 	apiURL = strings.TrimRight(apiURL, "/")
 
@@ -1810,9 +1810,9 @@ func (a *App) testFirecrawl(conn config.Connection) testResponse {
 	if !ok {
 		return tunnelUnavailable(conn)
 	}
-	// The probe is a real scrape on API v2 (v1 answers HTTP 410 from
-	// 2026-12-10 on). It costs one credit.
-	probeURL := apiURL + "/v2/scrape"
+	// The probe is a real scrape, billed like any other. No maxAge is sent:
+	// a cached copy of example.com proves URL and key just as well.
+	probeURL := apiURL + tools.FirecrawlProbePath
 	reqBody := strings.NewReader(`{"url":"https://example.com","formats":[{"type":"markdown"}],"onlyMainContent":true}`)
 	req, err := http.NewRequest(http.MethodPost, probeURL, reqBody)
 	if err != nil {
@@ -1821,7 +1821,7 @@ func (a *App) testFirecrawl(conn config.Connection) testResponse {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+conn.Token)
 
-	testLog(conn.Name, "POST %s", probeURL)
+	testLog(conn.Name, "POST %s", redactURL(probeURL))
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		testLog(conn.Name, "request failed: %v", err)
@@ -1830,21 +1830,8 @@ func (a *App) testFirecrawl(conn config.Connection) testResponse {
 	resp.Body.Close()
 	testLog(conn.Name, "HTTP %d", resp.StatusCode)
 
-	return firecrawlTestResult(conn.Name, resp.StatusCode)
-}
-
-// firecrawlTestResult reads the status of the probe scrape. A 404 or 410 means
-// the URL answers, but not as Firecrawl API v2 — a v1-only instance, or a URL
-// that is not the API root — and counts as not connected: every tool of the
-// connection would fail the same way.
-func firecrawlTestResult(name string, status int) testResponse {
-	switch status {
-	case http.StatusUnauthorized, http.StatusPaymentRequired:
-		return testResponse{Connection: name, Connected: false, Message: fmt.Sprintf("Authentication failed (HTTP %d) — check your API key", status)}
-	case http.StatusNotFound, http.StatusGone:
-		return testResponse{Connection: name, Connected: false, Message: fmt.Sprintf("No Firecrawl API v2 at this URL (HTTP %d) — mux calls /v2; the API URL must be the root of an instance that serves it", status)}
-	}
-	return testResponse{Connection: name, Connected: true, Message: fmt.Sprintf("Connected: Firecrawl API (HTTP %d)", status)}
+	connected, message := tools.FirecrawlProbeResult(resp.StatusCode)
+	return testResponse{Connection: conn.Name, Connected: connected, Message: message}
 }
 
 func (a *App) testBrave(conn config.Connection) testResponse {

@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -25,6 +26,7 @@ type fakeFirecrawl struct {
 	status int
 	body   string
 
+	mu     sync.Mutex // guards what the handler records
 	calls  int
 	method string
 	path   string // escaped, as sent
@@ -36,6 +38,8 @@ func newFakeFirecrawl(t *testing.T) (*fakeFirecrawl, *Firecrawl) {
 	t.Helper()
 	f := &fakeFirecrawl{status: http.StatusOK, body: `{"success":true}`}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		f.calls++
 		f.method = r.Method
 		f.path = r.URL.EscapedPath()
@@ -67,6 +71,8 @@ func newFakeFirecrawl(t *testing.T) (*fakeFirecrawl, *Firecrawl) {
 // the API key.
 func (f *fakeFirecrawl) wantRequest(t *testing.T, method, path string) {
 	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.calls != 1 {
 		t.Fatalf("API calls = %d, want 1", f.calls)
 	}
@@ -81,6 +87,8 @@ func (f *fakeFirecrawl) wantRequest(t *testing.T, method, path string) {
 // wantSent compares the request body with want, both as decoded JSON.
 func (f *fakeFirecrawl) wantSent(t *testing.T, want string) {
 	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	var w map[string]any
 	if err := json.Unmarshal([]byte(want), &w); err != nil {
 		t.Fatalf("bad expectation: %v", err)
@@ -89,6 +97,27 @@ func (f *fakeFirecrawl) wantSent(t *testing.T, want string) {
 		got, _ := json.Marshal(f.sent)
 		t.Errorf("request body\n got: %s\nwant: %s", got, want)
 	}
+}
+
+// wantNoCall checks that the tool turned the arguments away itself.
+func (f *fakeFirecrawl) wantNoCall(t *testing.T, res *mcp.CallToolResult) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !res.IsError {
+		t.Errorf("no error, result: %s", resultText(t, res))
+	}
+	if f.calls != 0 {
+		t.Errorf("API was called %d times", f.calls)
+	}
+}
+
+// sentField returns one field of the recorded request body.
+func (f *fakeFirecrawl) sentField(key string) (any, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	v, ok := f.sent[key]
+	return v, ok
 }
 
 func firecrawlTool(t *testing.T, fc *Firecrawl, name string) ToolDef {
@@ -158,14 +187,20 @@ func TestFirecrawlScrape_RejectsBeforeCalling(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, fc := newFakeFirecrawl(t)
-			res := callFirecrawl(t, fc, "scrape", args)
-			if !res.IsError {
-				t.Errorf("no error, result: %s", resultText(t, res))
-			}
-			if f.calls != 0 {
-				t.Errorf("API was called %d times", f.calls)
-			}
+			f.wantNoCall(t, callFirecrawl(t, fc, "scrape", args))
 		})
+	}
+}
+
+// The API caps maxAge at seven days; a number beyond int64 must not reach it
+// as whatever the conversion makes of it.
+func TestFirecrawlScrape_MaxAgeIsCapped(t *testing.T) {
+	f, fc := newFakeFirecrawl(t)
+
+	callFirecrawl(t, fc, "scrape", map[string]any{"url": "https://example.com", "maxAge": 1e20})
+
+	if got, _ := f.sentField("maxAge"); got != float64(7*24*60*60*1000) {
+		t.Errorf("maxAge = %v, want seven days in milliseconds", got)
 	}
 }
 
@@ -183,7 +218,7 @@ func TestFirecrawlFormats(t *testing.T) {
 		{"markdown,rawHtml", []map[string]any{md, {"type": "rawHtml"}}, false},
 		{"screenshot", []map[string]any{{"type": "screenshot"}}, false},
 		{"screenshot@fullPage", []map[string]any{{"type": "screenshot", "fullPage": true}}, false},
-		// A format this connector has never heard of goes through as named.
+		// A format the tool description does not list goes through as named.
 		{"summary, branding", []map[string]any{{"type": "summary"}, {"type": "branding"}}, false},
 	} {
 		got, markdownOnly := firecrawlFormats(tc.list)
@@ -213,14 +248,14 @@ func TestFirecrawlSearch(t *testing.T) {
 	}
 
 	callFirecrawl(t, fc, "search", map[string]any{"query": "mux", "limit": float64(2)})
-	if got := f.sent["limit"]; got != float64(2) {
+	if got, _ := f.sentField("limit"); got != float64(2) {
 		t.Errorf("limit = %v, want the caller's 2", got)
 	}
 }
 
 func TestFirecrawlCrawl(t *testing.T) {
 	f, fc := newFakeFirecrawl(t)
-	f.body = `{"success":true,"id":"0196f0a1-crawl","url":"https://api.firecrawl.dev/v2/crawl/0196f0a1-crawl"}`
+	f.body = `{"success":true,"id":"0196f0a1-7c3e-7b52-9d2a-4f1c8e6a0b3d","url":"https://api.firecrawl.dev/v2/crawl/0196f0a1-7c3e-7b52-9d2a-4f1c8e6a0b3d"}`
 
 	res := callFirecrawl(t, fc, "crawl", map[string]any{"url": "https://example.com/docs"})
 
@@ -247,7 +282,7 @@ func TestFirecrawlCrawl_MaxDepthBecomesIncludePaths(t *testing.T) {
 	})
 
 	f.wantRequest(t, http.MethodPost, "/v2/crawl")
-	if _, ok := f.sent["maxDepth"]; ok {
+	if _, ok := f.sentField("maxDepth"); ok {
 		t.Error("maxDepth was sent — v2 has no such option")
 	}
 	// One segment for /docs itself plus the one maxDepth allows below it.
@@ -259,8 +294,35 @@ func TestFirecrawlCrawl_MaxDepthBecomesIncludePaths(t *testing.T) {
 	}`)
 }
 
+// A maxDepth that is not a whole number from 1 to 100 is turned away before
+// the call.
+func TestFirecrawlCrawl_MaxDepthBounds(t *testing.T) {
+	for name, args := range map[string]map[string]any{
+		"fraction":           {"url": "https://example.com", "maxDepth": 0.5},
+		"one and a half":     {"url": "https://example.com", "maxDepth": 1.5},
+		"zero":               {"url": "https://example.com", "maxDepth": float64(0)},
+		"negative":           {"url": "https://example.com", "maxDepth": float64(-1)},
+		"above the bound":    {"url": "https://example.com", "maxDepth": float64(101)},
+		"beyond int":         {"url": "https://example.com", "maxDepth": 1e19},
+		"url does not parse": {"url": "https://exa mple.com/%zz", "maxDepth": float64(1)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, fc := newFakeFirecrawl(t)
+			f.wantNoCall(t, callFirecrawl(t, fc, "crawl", args))
+		})
+	}
+
+	f, fc := newFakeFirecrawl(t)
+	callFirecrawl(t, fc, "crawl", map[string]any{"url": "https://example.com", "maxDepth": float64(100)})
+	f.wantRequest(t, http.MethodPost, "/v2/crawl")
+	if _, ok := f.sentField("includePaths"); !ok {
+		t.Error("maxDepth 100 was not applied")
+	}
+}
+
 // The patterns are matched by Firecrawl against the pathname of every URL, the
-// starting URL included. Checked here against what v1's maxDepth let through.
+// starting URL included. The depth counts from the starting URL, as Firecrawl
+// sees that URL.
 func TestFirecrawlDepthPaths(t *testing.T) {
 	for _, tc := range []struct {
 		start    string
@@ -283,6 +345,36 @@ func TestFirecrawlDepthPaths(t *testing.T) {
 			start: "https://example.com/docs/index.html", maxDepth: 1,
 			in:  []string{"/docs/index.html", "/docs/a", "/docs/a/index.php"},
 			out: []string{"/docs/a/b"},
+		},
+		{
+			// index.php in the middle of the starting URL is a segment, as it
+			// is for the patterns: one level below the start has to pass.
+			start: "https://example.com/index.php/docs", maxDepth: 1,
+			in:  []string{"/index.php/docs", "/index.php/docs/a"},
+			out: []string{"/index.php/docs/a/b"},
+		},
+		{
+			// Without scheme the API reads http://: the host is no segment.
+			start: "example.com/docs", maxDepth: 1,
+			in:  []string{"/docs", "/docs/a"},
+			out: []string{"/docs/a/b"},
+		},
+		{
+			// host:port without scheme — not a scheme "example.com".
+			start: "example.com:8080/docs/guide", maxDepth: 1,
+			in:  []string{"/docs/guide", "/docs/guide/a"},
+			out: []string{"/docs/guide/a/b"},
+		},
+		{
+			start: "localhost:3000", maxDepth: 1,
+			in:  []string{"/", "/a"},
+			out: []string{"/a/b"},
+		},
+		{
+			// An encoded slash stays inside its segment.
+			start: "https://example.com/a%2Fb", maxDepth: 1,
+			in:  []string{"/a%2Fb", "/a%2Fb/c"},
+			out: []string{"/a%2Fb/c/d"},
 		},
 	} {
 		patterns, err := firecrawlDepthPaths(tc.start, tc.maxDepth)
@@ -318,9 +410,9 @@ func TestFirecrawlCrawlStatus(t *testing.T) {
 	f, fc := newFakeFirecrawl(t)
 	f.body = `{"status":"completed","total":1,"completed":1,"creditsUsed":1,"data":[{"markdown":"# A"}]}`
 
-	res := callFirecrawl(t, fc, "crawl_status", map[string]any{"id": "0196f0a1-crawl"})
+	res := callFirecrawl(t, fc, "crawl_status", map[string]any{"id": "0196f0a1-7c3e-7b52-9d2a-4f1c8e6a0b3d"})
 
-	f.wantRequest(t, http.MethodGet, "/v2/crawl/0196f0a1-crawl")
+	f.wantRequest(t, http.MethodGet, "/v2/crawl/0196f0a1-7c3e-7b52-9d2a-4f1c8e6a0b3d")
 	if f.sent != nil {
 		t.Errorf("GET carried a body: %v", f.sent)
 	}
@@ -329,14 +421,12 @@ func TestFirecrawlCrawlStatus(t *testing.T) {
 	}
 }
 
-// An id is one path segment, whatever it holds: it must not be able to reach
-// another endpoint or to add a query.
-func TestFirecrawlCrawlStatus_IDIsOneSegment(t *testing.T) {
-	f, fc := newFakeFirecrawl(t)
-
-	callFirecrawl(t, fc, "crawl_status", map[string]any{"id": "../team/credit-usage?x=1"})
-
-	f.wantRequest(t, http.MethodGet, "/v2/crawl/..%2Fteam%2Fcredit-usage%3Fx=1")
+// An id that could leave its path segment or add a query never reaches the API.
+func TestFirecrawlCrawlStatus_RejectsWhatIsNoID(t *testing.T) {
+	for _, id := range []string{"", "..", ".", "active", "0196f0a1", "../team/credit-usage", "0196f0a1-7c3e-7b52-9d2a-4f1c8e6a0b3d?skip=10", "a/b", "a b", "a%2Fb", "a#b"} {
+		f, fc := newFakeFirecrawl(t)
+		f.wantNoCall(t, callFirecrawl(t, fc, "crawl_status", map[string]any{"id": id}))
+	}
 }
 
 func TestFirecrawlMap(t *testing.T) {
@@ -380,8 +470,27 @@ func TestFirecrawlUsage(t *testing.T) {
 	}
 }
 
+// The API describes the credit fields as numbers, not integers.
+func TestFirecrawlUsage_FractionalCredits(t *testing.T) {
+	f, fc := newFakeFirecrawl(t)
+	f.body = `{"success":true,"data":{"remainingCredits":12.5,"planCredits":50}}`
+
+	res := callFirecrawl(t, fc, "usage", nil)
+
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", resultText(t, res))
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, res)), &got); err != nil {
+		t.Fatalf("result is not JSON: %v", err)
+	}
+	if got["remainingCredits"] != 12.5 || got["usedCredits"] != 37.5 || got["percentUsed"] != "75.0%" {
+		t.Errorf("result = %v", got)
+	}
+}
+
 // What the API refuses comes back as a tool error carrying its status and its
-// own words — for v1 after the shutdown that was the HTTP 410.
+// own words.
 func TestFirecrawl_APIErrorIsAToolError(t *testing.T) {
 	for _, tc := range []struct {
 		tool string
@@ -390,7 +499,7 @@ func TestFirecrawl_APIErrorIsAToolError(t *testing.T) {
 		{"scrape", map[string]any{"url": "https://example.com"}},
 		{"search", map[string]any{"query": "q"}},
 		{"crawl", map[string]any{"url": "https://example.com"}},
-		{"crawl_status", map[string]any{"id": "x"}},
+		{"crawl_status", map[string]any{"id": "0196f0a1-7c3e-7b52-9d2a-4f1c8e6a0b3d"}},
 		{"map", map[string]any{"url": "https://example.com"}},
 		{"usage", nil},
 	} {
@@ -422,5 +531,32 @@ func TestNewFirecrawl(t *testing.T) {
 	}
 	if fc.baseURL != "https://api.firecrawl.dev" {
 		t.Errorf("default base URL = %q", fc.baseURL)
+	}
+}
+
+// The reading of the connection test's probe status. The test itself lives in
+// the desktop build, which CI does not compile; its judgement is here.
+func TestFirecrawlProbeResult(t *testing.T) {
+	if FirecrawlProbePath != "/v2/scrape" {
+		t.Errorf("probe path = %q", FirecrawlProbePath)
+	}
+	for _, tc := range []struct {
+		status    int
+		connected bool
+		message   string
+	}{
+		{http.StatusOK, true, "Connected"},
+		// Rate-limited: URL and key were accepted.
+		{http.StatusTooManyRequests, true, "Connected"},
+		{http.StatusUnauthorized, false, "check your API key"},
+		{http.StatusPaymentRequired, false, "check the credits"},
+		// v1 after the shutdown, or an instance that never served v2.
+		{http.StatusGone, false, "No Firecrawl API v2"},
+		{http.StatusNotFound, false, "No Firecrawl API v2"},
+	} {
+		connected, message := FirecrawlProbeResult(tc.status)
+		if connected != tc.connected || !strings.Contains(message, tc.message) {
+			t.Errorf("HTTP %d: connected=%v, %q — want connected=%v and %q in the message", tc.status, connected, message, tc.connected, tc.message)
+		}
 	}
 }

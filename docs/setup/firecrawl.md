@@ -19,7 +19,7 @@
 
 ## After creating
 
-Click **Test** to verify the connection. mux probes the API with a test request — a scrape of `example.com`, which costs one credit.
+Click **Test** to verify the connection. mux probes the API with a test request — a scrape of `example.com`, billed like any other scrape.
 
 ## Notes
 
