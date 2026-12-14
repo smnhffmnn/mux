@@ -1252,13 +1252,14 @@ func TestSubjectStaysOnTheLineOfItsFieldName(t *testing.T) {
 		"a long ASCII word after a short one":     "Link " + strings.Repeat("b", 90),
 		"an ASCII word one too long for the line": strings.Repeat("c", 70) + " d",
 		"an ASCII word that just fits":            strings.Repeat("e", 69) + " f",
+		"spaces before a word that just fits":     "  " + strings.Repeat("g", 69),
 	} {
 		raw, _ := composeRaw(t, im, outgoingMail{To: []string{"a@example.org"}, Subject: subject, Body: "y"})
 		head := string(raw[:bytes.Index(raw, []byte("\r\n\r\n"))])
-		if strings.Contains(head, "Subject:\r\n") || strings.Contains(head, "Subject: \r\n") {
-			t.Errorf("%s: the field name stands alone on its line:\n%s", name, head)
-		}
 		for _, line := range strings.Split(head, "\r\n") {
+			if rest, ok := strings.CutPrefix(line, "Subject:"); ok && strings.TrimSpace(rest) == "" {
+				t.Errorf("%s: the field name stands alone on its line:\n%s", name, head)
+			}
 			if strings.Contains(line, "=?") && len(line) > 76 {
 				t.Errorf("%s: a line with an encoded-word has %d characters (RFC 2047: 76): %q", name, len(line), line)
 			}
@@ -1267,14 +1268,16 @@ func TestSubjectStaysOnTheLineOfItsFieldName(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, err := new(mime.WordDecoder).DecodeHeader(msg.Header.Get("Subject")); err != nil || got != subject {
+		if got, err := new(mime.WordDecoder).DecodeHeader(msg.Header.Get("Subject")); err != nil || got != strings.TrimLeft(subject, " ") {
 			t.Errorf("%s: the subject reads back as %q (%v)", name, got, err)
 		}
 	}
 }
 
-// finishes runs fn and fails the test when it has not returned in time — for
-// code whose failure is a loop without an end.
+// finishes runs fn and ends the test binary when it has not returned in
+// time — for code whose failure is a loop without an end. Not t.Fatal: the
+// loop would run on beside the tests that follow, and the one seen here took
+// more than a gigabyte of memory a second.
 func finishes(t *testing.T, what string, fn func()) {
 	t.Helper()
 	done := make(chan struct{})
@@ -1284,8 +1287,8 @@ func finishes(t *testing.T, what string, fn func()) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatalf("%s did not return", what)
+	case <-time.After(2 * time.Second):
+		panic(t.Name() + ": " + what + " did not return")
 	}
 }
 

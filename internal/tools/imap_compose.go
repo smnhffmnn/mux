@@ -644,7 +644,9 @@ func (im *IMAP) compose(m outgoingMail) *encodedMail {
 	if len(m.Bcc) > 0 {
 		h.WriteString(foldHeader("Bcc", formatAddressList(m.Bcc)))
 	}
-	h.WriteString(foldHeader("Subject", encodeHeader(sanitizeHeaderValue(m.Subject))))
+	// Without leading spaces: they would stand on the field's first line and
+	// push the first word off it.
+	h.WriteString(foldHeader("Subject", encodeHeader(strings.TrimLeft(sanitizeHeaderValue(m.Subject), " "))))
 	h.WriteString("Date: " + time.Now().Format(time.RFC1123Z) + "\r\n")
 	h.WriteString("MIME-Version: 1.0\r\n")
 
@@ -698,8 +700,9 @@ func newBoundary() string {
 // foldHeader renders one header field, folded before words that would take
 // the line past 78 characters (RFC 5322 2.2.3) — also before the first one,
 // which leaves the field name alone on its line: the place of an address or
-// a message ID too long to stand behind it. A subject does not get there,
-// encodeHeader keeps its words short enough. Folding replaces a space by CRLF
+// a message ID too long to stand behind it. A subject does not get there:
+// it is written without leading spaces, and encodeHeader keeps its words
+// short enough. Folding replaces a space by CRLF
 // and that space, so unfolding restores the value exactly; only a single
 // word longer than a line stays unbroken.
 func foldHeader(name, value string) string {
@@ -806,8 +809,9 @@ func sanitizeHeaderValue(s string) string {
 // with a line break (see encodedWords).
 //
 // The subject of a reply or a forward is the one of a mail anybody can send,
-// and an encoded-word there may decode to bytes that are no UTF-8: they are
-// replaced, so that what goes out as utf-8 is utf-8.
+// and it may hold bytes that are no UTF-8 — an encoded-word that decodes to
+// them, or eight-bit text put into the header as it is: they are replaced,
+// so that the subject that goes out as utf-8 is utf-8.
 func encodeHeader(s string) string {
 	const longestWord = 78 - len("Subject: ")
 	s = strings.ToValidUTF8(s, "\uFFFD")
@@ -839,9 +843,9 @@ func encodedWords(s string) string {
 	var words []string
 	for len(s) > 0 {
 		// Cut where a character begins: at most three bytes back. Bytes that
-		// begin none for longer than that are no UTF-8, and are cut where
-		// the word ends — going back further would end at a word of nothing,
-		// and at a loop that never gets through s.
+		// begin none for longer than that are no UTF-8, and are cut there —
+		// going back further would end at a word of nothing, and at a loop
+		// that never gets through s.
 		n := min(chunk, len(s))
 		for back := 0; back < utf8.UTFMax-1 && n < len(s) && !utf8.RuneStart(s[n]); back++ {
 			n--
