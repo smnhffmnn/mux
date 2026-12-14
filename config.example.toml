@@ -167,8 +167,9 @@ read_only = true
 # deny_commands = ["journalctl --vacuum*"]              # optional, always wins
 # Private key stored as secret (key: "web01-private-key"), passphrase as "web01-private-key-passphrase"
 
-# IMAP mailbox: conversations, archive/delete, reply and forward drafts —
-# optionally sending over SMTP with the same account
+# IMAP mailbox: conversations in every folder, attachments, archive/delete/move,
+# folders, drafts (new, reply, forward) with attachments — optionally sending
+# over SMTP with the same account
 # [[connections]]
 # name = "mail"
 # type = "imap"
@@ -178,7 +179,7 @@ read_only = true
 # from_name = "Jane Doe"                        # optional: display name in From
 # smtp_host = "smtp.example.com"                # optional: submission server, same user and password
 # smtp_port = 587                               # 587 = STARTTLS (default), 465 = implicit TLS
-# allow_send = true                             # registers send_draft, reply_send, forward_send; smtp_host alone does not; user must be an address
+# allow_send = true                             # registers send_draft, send_message, reply_send, forward_send; smtp_host alone does not; user must be an address
 # smtp_saves_sent = false                       # true when the provider files SMTP mail in Sent itself (Gmail)
 # Password stored as secret (key: "mail-password")
 

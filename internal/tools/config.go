@@ -150,7 +150,7 @@ func (ct *ConfigTools) connectionAddTool() ToolDef {
 				mcp.Description("imap: SMTP port. Default 587 (STARTTLS); 465 is implicit TLS."),
 			),
 			mcp.WithBoolean("allow_send",
-				mcp.Description("imap, nylas: register the send tools (send_draft, reply_send, forward_send). imap requires smtp_host and a user that is an email address — a configured smtp_host alone does not enable sending. Default false."),
+				mcp.Description("imap, nylas: register the send tools (send_draft, reply_send, forward_send; imap also send_message). imap requires smtp_host and a user that is an email address — a configured smtp_host alone does not enable sending. Default false."),
 			),
 			mcp.WithBoolean("smtp_saves_sent",
 				mcp.Description("imap: the provider files mail submitted over SMTP in the Sent folder itself (Gmail does), so mux skips its own copy. Default false."),

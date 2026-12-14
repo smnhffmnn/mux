@@ -764,24 +764,24 @@ func TestGraphAttachmentEntries(t *testing.T) {
 	cases := []struct {
 		name string
 		raw  any
-		want []graphAttachmentEntry
+		want []attachmentEntry
 		err  string
 	}{
-		{"strings", []any{"blob:a", " /x/y "}, []graphAttachmentEntry{{file: "blob:a"}, {file: "/x/y"}}, ""},
-		{"string slice", []string{"blob:a"}, []graphAttachmentEntry{{file: "blob:a"}}, ""},
-		{"objects", []any{map[string]any{"file": "blob:a", "name": "n.txt"}}, []graphAttachmentEntry{{file: "blob:a", name: "n.txt"}}, ""},
-		{"one string", "blob:a", []graphAttachmentEntry{{file: "blob:a"}}, ""},
-		{"one object", map[string]any{"file": "/p"}, []graphAttachmentEntry{{file: "/p"}}, ""},
-		{"json text", `["blob:a", {"file": "/p", "name": "q"}]`, []graphAttachmentEntry{{file: "blob:a"}, {file: "/p", name: "q"}}, ""},
+		{"strings", []any{"blob:a", " /x/y "}, []attachmentEntry{{file: "blob:a"}, {file: "/x/y"}}, ""},
+		{"string slice", []string{"blob:a"}, []attachmentEntry{{file: "blob:a"}}, ""},
+		{"objects", []any{map[string]any{"file": "blob:a", "name": "n.txt"}}, []attachmentEntry{{file: "blob:a", name: "n.txt"}}, ""},
+		{"one string", "blob:a", []attachmentEntry{{file: "blob:a"}}, ""},
+		{"one object", map[string]any{"file": "/p"}, []attachmentEntry{{file: "/p"}}, ""},
+		{"json text", `["blob:a", {"file": "/p", "name": "q"}]`, []attachmentEntry{{file: "blob:a"}, {file: "/p", name: "q"}}, ""},
 		{"empty string", "  ", nil, ""},
-		{"blank entries dropped", []any{"", "blob:a"}, []graphAttachmentEntry{{file: "blob:a"}}, ""},
+		{"blank entries dropped", []any{"", "blob:a"}, []attachmentEntry{{file: "blob:a"}}, ""},
 		{"bad json", "[oops", nil, "not a JSON list"},
 		{"number", 3, nil, "must be a list"},
 		{"name not a string", []any{map[string]any{"file": "/p", "name": 1}}, nil, "name must be a string"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := graphAttachmentEntries(c.raw)
+			got, err := attachmentEntries(c.raw)
 			if c.err != "" {
 				if err == nil || !strings.Contains(err.Error(), c.err) {
 					t.Fatalf("want error %q, got %v", c.err, err)

@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -89,6 +90,10 @@ func testCertificate(t *testing.T) (*tls.Config, *x509.CertPool) {
 type testBackend struct {
 	mem      *memory.Backend
 	specials map[string]string // mailbox name → attribute
+	// noStructure makes every fetch of BODYSTRUCTURE fail, as servers do for
+	// a message they cannot parse; noSections every fetch of a message part.
+	noStructure *atomic.Bool
+	noSections  *atomic.Bool
 }
 
 func (b *testBackend) Login(ci *imaplib.ConnInfo, user, pass string) (backend.User, error) {
@@ -99,12 +104,14 @@ func (b *testBackend) Login(ci *imaplib.ConnInfo, user, pass string) (backend.Us
 	if err != nil {
 		return nil, err
 	}
-	return &specialUseUser{User: u, specials: b.specials}, nil
+	return &specialUseUser{User: u, specials: b.specials, noStructure: b.noStructure, noSections: b.noSections}, nil
 }
 
 type specialUseUser struct {
 	backend.User
-	specials map[string]string
+	specials    map[string]string
+	noStructure *atomic.Bool
+	noSections  *atomic.Bool
 }
 
 func (u *specialUseUser) ListMailboxes(subscribed bool) ([]backend.Mailbox, error) {
@@ -115,6 +122,59 @@ func (u *specialUseUser) ListMailboxes(subscribed bool) ([]backend.Mailbox, erro
 		}
 	}
 	return boxes, err
+}
+
+// GetMailbox hands out mailboxes that can MOVE: go-imap's server announces
+// the extension whatever the backend, and the memory backend lacks it.
+func (u *specialUseUser) GetMailbox(name string) (backend.Mailbox, error) {
+	mb, err := u.User.GetMailbox(name)
+	if err != nil {
+		return nil, err
+	}
+	return &movingMailbox{Mailbox: mb, noStructure: u.noStructure, noSections: u.noSections}, nil
+}
+
+type movingMailbox struct {
+	backend.Mailbox
+	noStructure *atomic.Bool
+	noSections  *atomic.Bool
+}
+
+func (m *movingMailbox) ListMessages(uid bool, seqSet *imaplib.SeqSet, items []imaplib.FetchItem, ch chan<- *imaplib.Message) error {
+	refused := m.noStructure != nil && m.noStructure.Load() && slices.Contains(items, imaplib.FetchBodyStructure)
+	if m.noSections != nil && m.noSections.Load() {
+		for _, item := range items {
+			if strings.HasPrefix(string(item), "BODY") && item != imaplib.FetchBodyStructure {
+				refused = true
+			}
+		}
+	}
+	if refused {
+		close(ch)
+		return errors.New("Some messages could not be FETCHed (Failure)")
+	}
+	return m.Mailbox.ListMessages(uid, seqSet, items, ch)
+}
+
+// MoveMessages moves as RFC 6851 asks: the messages appear in dest and are
+// gone from the source, other messages flagged \Deleted stay.
+func (m *movingMailbox) MoveMessages(uid bool, seqSet *imaplib.SeqSet, dest string) error {
+	if err := m.CopyMessages(uid, seqSet, dest); err != nil {
+		return err
+	}
+	mem := m.Mailbox.(*memory.Mailbox)
+	kept := mem.Messages[:0]
+	for i, msg := range mem.Messages {
+		id := uint32(i + 1)
+		if uid {
+			id = msg.Uid
+		}
+		if !seqSet.Contains(id) {
+			kept = append(kept, msg)
+		}
+	}
+	mem.Messages = kept
+	return nil
 }
 
 type specialUseMailbox struct {
@@ -148,10 +208,13 @@ type fakeSMTP struct {
 	authMechs   string // offered after TLS, default "PLAIN LOGIN"
 	refuseData  bool   // answer the end of DATA with 554
 	dropOnData  bool   // close the connection instead of answering the end of DATA
+	stallOnData bool   // take the message and never answer
+	onDataEnd   func() // runs once the whole message has arrived, before the answer
 
 	mu         sync.Mutex
 	deliveries []smtpDelivery
 	logins     int
+	hold       chan struct{} // closed when the test ends
 }
 
 func startFakeSMTP(t *testing.T, cfg *tls.Config, configure func(*fakeSMTP)) *fakeSMTP {
@@ -160,11 +223,11 @@ func startFakeSMTP(t *testing.T, cfg *tls.Config, configure func(*fakeSMTP)) *fa
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeSMTP{ln: ln, tlsConfig: cfg, authMechs: "PLAIN LOGIN"}
+	f := &fakeSMTP{ln: ln, tlsConfig: cfg, authMechs: "PLAIN LOGIN", hold: make(chan struct{})}
 	if configure != nil {
 		configure(f)
 	}
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { ln.Close(); close(f.hold) })
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -295,6 +358,13 @@ func (f *fakeSMTP) serve(conn net.Conn) {
 			if f.dropOnData {
 				return
 			}
+			if f.stallOnData {
+				<-f.hold
+				return
+			}
+			if f.onDataEnd != nil {
+				f.onDataEnd()
+			}
 			if f.refuseData {
 				_ = tp.PrintfLine("554 refused")
 				continue
@@ -334,6 +404,12 @@ type mailFixture struct {
 	im   *IMAP
 	user backend.User // the memory backend's user, for seeding and inspection
 	smtp *fakeSMTP
+	// noStructure switches the server to refusing BODYSTRUCTURE, noSections
+	// to refusing the parts of a message.
+	noStructure *atomic.Bool
+	noSections  *atomic.Bool
+	// hangUp ends every IMAP connection, as a server restart would.
+	hangUp func()
 }
 
 type fixtureOptions struct {
@@ -369,7 +445,8 @@ func newMailFixture(t *testing.T, opts fixtureOptions) *mailFixture {
 		}
 	}
 
-	srv := imapserver.New(&testBackend{mem: mem, specials: specials})
+	noStructure, noSections := new(atomic.Bool), new(atomic.Bool)
+	srv := imapserver.New(&testBackend{mem: mem, specials: specials, noStructure: noStructure, noSections: noSections})
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", tlsCfg)
 	if err != nil {
 		t.Fatal(err)
@@ -402,7 +479,7 @@ func newMailFixture(t *testing.T, opts fixtureOptions) *mailFixture {
 	if fs.implicitTLS && im.smtp != nil {
 		im.smtp.implicitTLS = true // the test server cannot listen on 465
 	}
-	return &mailFixture{t: t, im: im, user: user, smtp: fs}
+	return &mailFixture{t: t, im: im, user: user, smtp: fs, noStructure: noStructure, noSections: noSections, hangUp: func() { srv.Close() }}
 }
 
 // seed stores a message in a mailbox of the test account.
@@ -505,6 +582,51 @@ const threadMessage = "From: Alice <alice@example.org>\r\n" +
 func conversationID(t *testing.T) string {
 	t.Helper()
 	return makeConversationID(normalizeSubject("Angebot"))
+}
+
+// mailBytes writes an encoded message out under the given header, as a
+// mailbox would hold it.
+func mailBytes(t *testing.T, enc *encodedMail, head []byte) []byte {
+	t.Helper()
+	r := enc.reader(head)
+	defer r.Close()
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(raw)) != enc.messageSize(head) {
+		t.Fatalf("the message is %d bytes, messageSize announced %d", len(raw), enc.messageSize(head))
+	}
+	return raw
+}
+
+// composeRaw is compose's message as bytes, with its Message-ID.
+func composeRaw(t *testing.T, im *IMAP, m outgoingMail) ([]byte, string) {
+	t.Helper()
+	enc := im.compose(m)
+	return mailBytes(t, enc, enc.head), enc.id
+}
+
+// draftOut is a draft made ready for submission, as bytes.
+type draftOut struct {
+	transmit   []byte
+	sentCopy   []byte
+	recipients []string
+}
+
+// prepareDraftBytes runs prepareDraftForSending and writes both variants out.
+func prepareDraftBytes(raw []byte, now time.Time) (draftOut, error) {
+	draft, out, err := prepareDraftForSending(raw, now)
+	if err != nil {
+		return draftOut{}, err
+	}
+	join := func(head []byte) []byte {
+		r := draft.reader(head)
+		defer r.Close()
+		b, _ := io.ReadAll(r)
+		return b
+	}
+	return draftOut{transmit: join(out.transmitHead), sentCopy: join(out.sentHead), recipients: out.recipients}, nil
 }
 
 func decodeQP(t *testing.T, s string) string {
@@ -632,7 +754,7 @@ func TestReplyRecipients(t *testing.T) {
 func TestComposeEncoding(t *testing.T) {
 	im := &IMAP{user: testAccount, fromName: "Jörg Müller", domain: "example.com"}
 
-	raw, id := im.compose(outgoingMail{To: []string{"a@example.org"}, Subject: "Grüße", Body: "Grüße aus Düsseldorf\nZeile zwei"})
+	raw, id := composeRaw(t, im, outgoingMail{To: []string{"a@example.org"}, Subject: "Grüße", Body: "Grüße aus Düsseldorf\nZeile zwei"})
 	msg, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
 		t.Fatal(err)
@@ -658,7 +780,7 @@ func TestComposeEncoding(t *testing.T) {
 		t.Error("every line must end in CRLF")
 	}
 
-	raw, id2 := im.compose(outgoingMail{To: []string{"a@example.org"}, Subject: "Hello", Body: "plain text"})
+	raw, id2 := composeRaw(t, im, outgoingMail{To: []string{"a@example.org"}, Subject: "Hello", Body: "plain text"})
 	if !bytes.Contains(raw, []byte("Content-Transfer-Encoding: 7bit\r\n")) {
 		t.Error("an ASCII body should stay 7bit")
 	}
@@ -667,7 +789,7 @@ func TestComposeEncoding(t *testing.T) {
 	}
 
 	plain := &IMAP{user: testAccount, domain: "example.com"}
-	raw, _ = plain.compose(outgoingMail{To: []string{"a@example.org"}, Subject: "x", Body: "y"})
+	raw, _ = composeRaw(t, plain, outgoingMail{To: []string{"a@example.org"}, Subject: "x", Body: "y"})
 	if !bytes.HasPrefix(raw, []byte("From: <me@example.com>\r\n")) {
 		t.Errorf("without a display name From stays the bare address: %q", raw[:40])
 	}
@@ -686,7 +808,7 @@ func TestPrepareDraftForSending(t *testing.T) {
 		"Body\r\n"
 	now := time.Date(2026, 10, 26, 9, 30, 0, 0, time.UTC)
 
-	out, err := prepareDraftForSending([]byte(raw), now)
+	out, err := prepareDraftBytes([]byte(raw), now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -708,10 +830,10 @@ func TestPrepareDraftForSending(t *testing.T) {
 		t.Errorf("the Sent copy keeps Bcc:\n%s", out.sentCopy)
 	}
 
-	if _, err := prepareDraftForSending([]byte("Subject: x\r\n\r\nno one"), now); err == nil {
+	if _, err := prepareDraftBytes([]byte("Subject: x\r\n\r\nno one"), now); err == nil {
 		t.Error("a draft without recipients must not be sent")
 	}
-	if _, err := prepareDraftForSending([]byte("To: a@example.org"), now); err == nil {
+	if _, err := prepareDraftBytes([]byte("To: a@example.org"), now); err == nil {
 		t.Error("a draft without a header/body separator must be refused")
 	}
 }
@@ -867,8 +989,8 @@ func TestIMAPSendDraftWrittenElsewhere(t *testing.T) {
 func TestIMAPSendDraftTwoCopies(t *testing.T) {
 	f := newMailFixture(t, fixtureOptions{})
 	draft := "To: a@example.org\r\nSubject: x\r\nMessage-ID: <dup@example.com>\r\n\r\nText\r\n"
-	f.seed("Mein Entwurf", draft)
-	f.seed("Mein Entwurf", draft)
+	f.seed("Mein Entwurf", draft, imaplib.DraftFlag)
+	f.seed("Mein Entwurf", draft, imaplib.DraftFlag)
 
 	if _, errText := f.call(f.im.handleSendDraft, map[string]any{"draft_id": "<dup@example.com>"}); !strings.Contains(errText, "2 drafts") {
 		t.Errorf("two drafts with one Message-ID: %q", errText)
@@ -946,10 +1068,10 @@ func TestSMTPSessionVariants(t *testing.T) {
 					f.im.password = c.Password
 				}
 			}
-			raw, _ := f.im.compose(outgoingMail{To: []string{"a@example.org"}, Subject: "x", Body: "y"})
+			enc := f.im.compose(outgoingMail{To: []string{"a@example.org"}, Subject: "x", Body: "y"})
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			err := f.im.submit(ctx, []string{"a@example.org"}, raw)
+			err := f.im.submit(ctx, []string{"a@example.org"}, enc, enc.head)
 
 			if tt.wantErr == "" {
 				if err != nil {
@@ -972,7 +1094,7 @@ func TestSMTPSessionVariants(t *testing.T) {
 
 func TestSMTPRefusesEightBitWithout8BITMIME(t *testing.T) {
 	f := newMailFixture(t, fixtureOptions{smtp: func(s *fakeSMTP) { s.no8BitMIME = true }})
-	f.seed("Mein Entwurf", "To: a@example.org\r\nSubject: x\r\nMessage-ID: <8bit@example.com>\r\nContent-Transfer-Encoding: 8bit\r\n\r\nGrüße\r\n")
+	f.seed("Mein Entwurf", "To: a@example.org\r\nSubject: x\r\nMessage-ID: <8bit@example.com>\r\nContent-Transfer-Encoding: 8bit\r\n\r\nGrüße\r\n", imaplib.DraftFlag)
 
 	if _, errText := f.call(f.im.handleSendDraft, map[string]any{"draft_id": "<8bit@example.com>"}); !strings.Contains(errText, "8BITMIME") {
 		t.Errorf("8-bit draft to a server without 8BITMIME: %q", errText)
@@ -1059,16 +1181,16 @@ func TestSendToolDescriptionsCarryTheRule(t *testing.T) {
 
 func TestPrepareDraftRefusesBareLineBreaks(t *testing.T) {
 	raw := "To: <a@example.org>\nBcc: <secret@example.net>\r\nSubject: x\r\n\r\nBody\r\n"
-	if _, err := prepareDraftForSending([]byte(raw), time.Now()); err == nil || !strings.Contains(err.Error(), "CRLF") {
+	if _, err := prepareDraftBytes([]byte(raw), time.Now()); err == nil || !strings.Contains(err.Error(), "CRLF") {
 		t.Errorf("a header with a bare LF: err = %v, want a refusal", err)
 	}
 	raw = "To: <a@example.org>\rBcc: <secret@example.net>\r\nSubject: x\r\n\r\nBody\r\n"
-	if _, err := prepareDraftForSending([]byte(raw), time.Now()); err == nil {
+	if _, err := prepareDraftBytes([]byte(raw), time.Now()); err == nil {
 		t.Error("a header with a bare CR must be refused too")
 	}
 	// The body may contain whatever the client wrote.
 	raw = "To: <a@example.org>\r\nSubject: x\r\n\r\nline\nline\r\n"
-	if _, err := prepareDraftForSending([]byte(raw), time.Now()); err != nil {
+	if _, err := prepareDraftBytes([]byte(raw), time.Now()); err != nil {
 		t.Errorf("bare LF in the body: %v", err)
 	}
 }
@@ -1084,7 +1206,7 @@ func TestComposeFoldsLongHeaders(t *testing.T) {
 		many = append(many, fmt.Sprintf("person%d@example.org", i))
 	}
 	subject := strings.Repeat("Größere Anfrage zur Lieferung ", 30)
-	raw, _ := im.compose(outgoingMail{
+	raw, _ := composeRaw(t, im, outgoingMail{
 		To: many, Cc: many, Subject: subject,
 		InReplyTo: refs[len(refs)-1], References: strings.Join(trimReferences(refs), " "),
 		Body: "x",
@@ -1150,8 +1272,8 @@ func TestIMAPSendDraftSkipsDeletedDrafts(t *testing.T) {
 func TestSubmitDialErrorSaysNotSent(t *testing.T) {
 	f := newMailFixture(t, fixtureOptions{})
 	f.im.smtp.port = 1 // nothing listens there
-	raw, _ := f.im.compose(outgoingMail{To: []string{"a@example.org"}, Subject: "x", Body: "y"})
-	err := f.im.submit(context.Background(), []string{"a@example.org"}, raw)
+	enc := f.im.compose(outgoingMail{To: []string{"a@example.org"}, Subject: "x", Body: "y"})
+	err := f.im.submit(context.Background(), []string{"a@example.org"}, enc, enc.head)
 	if err == nil || !strings.HasPrefix(err.Error(), "not sent:") {
 		t.Errorf("err = %v, want it to start with \"not sent:\"", err)
 	}
@@ -1278,7 +1400,7 @@ func TestIMAPReplyToAMessageWithoutSender(t *testing.T) {
 
 func TestPrepareDraftRepeatedRecipientFields(t *testing.T) {
 	raw := "To: a@example.org\r\nTo: b@example.org\r\nBcc: c@example.org\r\nBcc: d@example.org\r\nSubject: x\r\n\r\nBody\r\n"
-	out, err := prepareDraftForSending([]byte(raw), time.Now())
+	out, err := prepareDraftBytes([]byte(raw), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1309,7 +1431,7 @@ func TestIMAPSendWhenSentIsDrafts(t *testing.T) {
 		specials:  map[string]string{"Drafts": specialUseSent},
 		mailboxes: []string{"Drafts"},
 	})
-	f.seed("Drafts", "To: a@example.org\r\nSubject: x\r\nMessage-ID: <same@example.com>\r\n\r\nText\r\n")
+	f.seed("Drafts", "To: a@example.org\r\nSubject: x\r\nMessage-ID: <same@example.com>\r\n\r\nText\r\n", imaplib.DraftFlag)
 
 	res, errText := f.call(f.im.handleSendDraft, map[string]any{"draft_id": "<same@example.com>"})
 	if errText != "" {
