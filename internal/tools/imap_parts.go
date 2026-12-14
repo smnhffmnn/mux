@@ -761,7 +761,7 @@ func (im *IMAP) messageStructure(c *imapclient.Client, folderArg string, uid uin
 func attachmentOrigin(msg *imaplib.Message, mailbox string) map[string]any {
 	origin := map[string]any{"folder": mailbox, "uid": msg.Uid}
 	if env := msg.Envelope; env != nil {
-		origin["subject"] = env.Subject
+		origin["subject"] = strings.TrimSpace(env.Subject)
 		if len(env.From) > 0 {
 			origin["sender"] = addrString(env.From[0])
 		}

@@ -1236,6 +1236,62 @@ func TestComposeFoldsLongHeaders(t *testing.T) {
 	}
 }
 
+// A subject that needs encoded-words keeps its first word on the line of the
+// field name. A field whose first line holds the name alone is legal, but a
+// server may hand the unfolded value out with the space of the fold in front
+// (Cyrus does, in ENVELOPE), and every reader of the mailbox then sees a
+// subject that begins with a space.
+func TestSubjectStaysOnTheLineOfItsFieldName(t *testing.T) {
+	im := &IMAP{user: testAccount, domain: "example.com"}
+	for name, subject := range map[string]string{
+		"umlauts, longer than one encoded-word": "mux-Probe 1 — Entwurf mit Anhängen (äöü) — bitte ignorieren",
+		"umlauts, many words":                   strings.Repeat("Größere Anfrage zur Lieferung ", 6),
+		"no space at all":                       strings.Repeat("日本語", 30),
+		"one long ASCII word":                   "https://example.org/" + strings.Repeat("a", 90),
+		"a long ASCII word after a short one":   "Link " + strings.Repeat("b", 90),
+	} {
+		raw, _ := composeRaw(t, im, outgoingMail{To: []string{"a@example.org"}, Subject: subject, Body: "y"})
+		head := string(raw[:bytes.Index(raw, []byte("\r\n\r\n"))])
+		if strings.Contains(head, "Subject:\r\n") {
+			t.Errorf("%s: the field name stands alone on its line:\n%s", name, head)
+		}
+		for _, line := range strings.Split(head, "\r\n") {
+			if strings.Contains(line, "=?") && len(line) > 76 {
+				t.Errorf("%s: a line with an encoded-word has %d characters (RFC 2047: 76): %q", name, len(line), line)
+			}
+		}
+		msg, err := mail.ReadMessage(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := new(mime.WordDecoder).DecodeHeader(msg.Header.Get("Subject")); err != nil || got != subject {
+			t.Errorf("%s: the subject reads back as %q (%v)", name, got, err)
+		}
+	}
+}
+
+// What a server hands out as the subject may carry the white space of a
+// folded field; the subject mux shows, quotes and derives "Re:" and "Fwd:"
+// from does not.
+func TestSubjectFromTheServerIsTrimmed(t *testing.T) {
+	env := &imaplib.Envelope{Subject: " Angebot für die Größe\t"}
+	msgs := msgsFromIMAP([]*imaplib.Message{{Uid: 7, Envelope: env}})
+	if len(msgs) != 1 || msgs[0].Subject != "Angebot für die Größe" {
+		t.Errorf("subject = %q", msgs[0].Subject)
+	}
+	if got := attachmentOrigin(&imaplib.Message{Uid: 7, Envelope: env}, "INBOX")["subject"]; got != "Angebot für die Größe" {
+		t.Errorf("subject of an attachment's message = %q", got)
+	}
+}
+
+// An empty folder lists as an empty array, like a search without a hit.
+func TestNoConversationsAreAnEmptyList(t *testing.T) {
+	out, err := json.Marshal(buildConversations(map[string][]imapMsg{}, 25))
+	if err != nil || string(out) != "[]" {
+		t.Errorf("no conversations = %s (%v), want []", out, err)
+	}
+}
+
 func TestFoldHeaderRoundTrip(t *testing.T) {
 	value := "a  b " + strings.Repeat("word ", 40) + "end"
 	folded := foldHeader("X-Test", value)

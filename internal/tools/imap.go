@@ -797,7 +797,7 @@ func msgsFromIMAP(messages []*imaplib.Message) []imapMsg {
 			UID:       msg.Uid,
 			MessageID: normalizeMessageID(env.MessageId),
 			InReplyTo: normalizeMessageID(env.InReplyTo),
-			Subject:   env.Subject,
+			Subject:   strings.TrimSpace(env.Subject), // a folded field may arrive with its fold's space
 			Date:      env.Date,
 			Flags:     msg.Flags,
 		}
@@ -963,7 +963,7 @@ func buildConversations(groups map[string][]imapMsg, limit int) []imapConversati
 		return entries[i].latest.After(entries[j].latest)
 	})
 
-	var result []imapConversation
+	result := []imapConversation{} // an empty folder is an empty list, not null
 	for _, e := range entries {
 		if len(result) >= limit {
 			break

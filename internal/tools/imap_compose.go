@@ -697,9 +697,11 @@ func newBoundary() string {
 
 // foldHeader renders one header field, folded before words that would take
 // the line past 78 characters (RFC 5322 2.2.3) — also before the first one,
-// so an RFC 2047 encoded-word (up to 75 characters) gets a line of its own.
-// Folding replaces a space by CRLF and that space, so unfolding restores the
-// value exactly; only a single word longer than a line stays unbroken.
+// which leaves the field name alone on its line: the place of an address or
+// a message ID too long to stand behind it. A subject never gets there,
+// encodeHeader keeps its words short enough. Folding replaces a space by CRLF
+// and that space, so unfolding restores the value exactly; only a single
+// word longer than a line stays unbroken.
 func foldHeader(name, value string) string {
 	var b strings.Builder
 	b.WriteString(name + ":")
@@ -798,12 +800,14 @@ func sanitizeHeaderValue(s string) string {
 // encodeHeader encodes a header value with RFC 2047 where it cannot stand as
 // it is: non-ASCII characters (B5), control characters, or a word too long
 // for a line — encoded-words are short and can be folded, a run of a thousand
-// characters without a space cannot.
+// characters without a space cannot. Not with mime.QEncoding: its words run
+// up to 75 characters, the first of them fits behind no field name, and
+// foldHeader would begin the field with a line break (see encodedWords).
 func encodeHeader(s string) string {
 	word := 0
 	for _, r := range s {
 		if r > 126 || r < 0x20 {
-			return mime.QEncoding.Encode("utf-8", s)
+			return encodedWords(s)
 		}
 		if r == ' ' {
 			word = 0
@@ -818,9 +822,13 @@ func encodeHeader(s string) string {
 
 // encodedWords writes s as a row of short RFC 2047 encoded-words, also where
 // every character of it could stand as it is — the mime package encodes only
-// what needs it, and a word that is merely too long does not.
+// what needs it, and a word that is merely too long does not. A word is short
+// enough to stand behind "Subject: " within the 76 characters RFC 2047 gives
+// a line with an encoded-word: a subject whose first line is the field name
+// alone comes back from some servers with the space of the fold in front
+// (Cyrus, in ENVELOPE).
 func encodedWords(s string) string {
-	const chunk = 45 // bytes per word: 60 characters of base64, 72 with the frame
+	const chunk = 39 // bytes per word: 52 characters of base64, 64 with the frame
 	var words []string
 	for len(s) > 0 {
 		n := min(chunk, len(s))
