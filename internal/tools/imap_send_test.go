@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	imaplib "github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/backend"
@@ -1244,15 +1245,17 @@ func TestComposeFoldsLongHeaders(t *testing.T) {
 func TestSubjectStaysOnTheLineOfItsFieldName(t *testing.T) {
 	im := &IMAP{user: testAccount, domain: "example.com"}
 	for name, subject := range map[string]string{
-		"umlauts, longer than one encoded-word": "mux-Probe 1 — Entwurf mit Anhängen (äöü) — bitte ignorieren",
-		"umlauts, many words":                   strings.Repeat("Größere Anfrage zur Lieferung ", 6),
-		"no space at all":                       strings.Repeat("日本語", 30),
-		"one long ASCII word":                   "https://example.org/" + strings.Repeat("a", 90),
-		"a long ASCII word after a short one":   "Link " + strings.Repeat("b", 90),
+		"umlauts, longer than one encoded-word":   "mux-Probe 1 — Entwurf mit Anhängen (äöü) — bitte ignorieren",
+		"umlauts, many words":                     strings.Repeat("Größere Anfrage zur Lieferung ", 6),
+		"no space at all":                         strings.Repeat("日本語", 30),
+		"one long ASCII word":                     "https://example.org/" + strings.Repeat("a", 90),
+		"a long ASCII word after a short one":     "Link " + strings.Repeat("b", 90),
+		"an ASCII word one too long for the line": strings.Repeat("c", 70) + " d",
+		"an ASCII word that just fits":            strings.Repeat("e", 69) + " f",
 	} {
 		raw, _ := composeRaw(t, im, outgoingMail{To: []string{"a@example.org"}, Subject: subject, Body: "y"})
 		head := string(raw[:bytes.Index(raw, []byte("\r\n\r\n"))])
-		if strings.Contains(head, "Subject:\r\n") {
+		if strings.Contains(head, "Subject:\r\n") || strings.Contains(head, "Subject: \r\n") {
 			t.Errorf("%s: the field name stands alone on its line:\n%s", name, head)
 		}
 		for _, line := range strings.Split(head, "\r\n") {
@@ -1270,13 +1273,126 @@ func TestSubjectStaysOnTheLineOfItsFieldName(t *testing.T) {
 	}
 }
 
+// finishes runs fn and fails the test when it has not returned in time — for
+// code whose failure is a loop without an end.
+func finishes(t *testing.T, what string, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s did not return", what)
+	}
+}
+
+// A subject is not always text mux wrote: the one of a reply or a forward
+// comes from a mail anybody can send, and an encoded-word may decode to bytes
+// that are no UTF-8. Such a subject is encoded like any other — the bytes
+// that are no character replaced, and the splitting into words comes to an
+// end where no character begins for a whole word's length.
+func TestEncodeHeaderEndsOnInvalidUTF8(t *testing.T) {
+	for name, s := range map[string]string{
+		"continuation bytes only":            strings.Repeat("\x80", 100),
+		"continuation bytes after a word":    "Re: " + strings.Repeat("\x80", 40),
+		"a lead byte without its tail":       strings.Repeat("ä", 30) + "\xe2",
+		"continuation bytes between umlauts": "Größe " + strings.Repeat("\xbf", 80) + " für",
+	} {
+		var header, words string
+		finishes(t, "encodeHeader, "+name, func() { header = encodeHeader(s) })
+		want := strings.ToValidUTF8(s, "\uFFFD")
+		if got, err := new(mime.WordDecoder).DecodeHeader(header); err != nil || got != want {
+			t.Errorf("%s: reads back as %q (%v), want %q", name, got, err, want)
+		}
+		// encodedWords on its own, with the bytes as they are: it ends, and
+		// loses none of them.
+		finishes(t, "encodedWords, "+name, func() { words = encodedWords(s) })
+		var raw []byte
+		for _, w := range strings.Fields(words) {
+			b, err := base64.StdEncoding.DecodeString(strings.TrimSuffix(strings.TrimPrefix(w, "=?utf-8?b?"), "?="))
+			if err != nil || len(b) == 0 || len(w) > 64 {
+				t.Errorf("%s: word %q (%v)", name, w, err)
+			}
+			raw = append(raw, b...)
+		}
+		if string(raw) != s {
+			t.Errorf("%s: the words hold %q", name, raw)
+		}
+	}
+}
+
+// The same from the outside: a mail whose subject decodes to 40 bytes that
+// begin no character is answered and forwarded.
+func TestIMAPReplyToASubjectThatIsNoUTF8(t *testing.T) {
+	f := newMailFixture(t, fixtureOptions{})
+	f.seed("INBOX", "From: Mallory <mallory@example.org>\r\n"+
+		"To: me@example.com\r\n"+
+		"Subject: =?utf-8?b?"+base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x80}, 40))+"?=\r\n"+
+		"Date: Mon, 26 Oct 2026 08:00:00 +0100\r\n"+
+		"Message-ID: <no-utf8@example.org>\r\n"+
+		"Content-Type: text/plain; charset=utf-8\r\n"+
+		"\r\n"+
+		"Text\r\n")
+	list, errText := f.callList(f.im.handleListConversations, map[string]any{})
+	if errText != "" {
+		t.Fatal(errText)
+	}
+	var id any
+	for _, c := range list {
+		if latest, _ := c["latestMessage"].(map[string]any); latest["sender"] == "mallory@example.org" {
+			id = c["conversationId"]
+		}
+	}
+	if id == nil {
+		t.Fatalf("the mail is not among the %d conversations", len(list))
+	}
+	args := map[string]any{"conversation_id": id, "body": "ok", "to": "x@example.org"}
+	for name, handler := range map[string]func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error){
+		"create_reply_draft":   f.im.handleCreateReplyDraft,
+		"create_forward_draft": f.im.handleCreateForwardDraft,
+	} {
+		var res *mcp.CallToolResult
+		var err error
+		finishes(t, name, func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			res, err = handler(ctx, toolRequest(args))
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("%s: %v %s", name, err, resultText(t, res))
+		}
+	}
+	var subjects []string
+	for _, raw := range f.messages("Mein Entwurf") {
+		msg, err := mail.ReadMessage(strings.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		subject, err := new(mime.WordDecoder).DecodeHeader(msg.Header.Get("Subject"))
+		if err != nil || !utf8.ValidString(subject) {
+			t.Errorf("subject of a draft = %q (%v)", subject, err)
+		}
+		subjects = append(subjects, subject)
+	}
+	slices.Sort(subjects)
+	if want := []string{"Fwd: \uFFFD", "Re: \uFFFD"}; !slices.Equal(subjects, want) {
+		t.Errorf("drafts = %q, want %q", subjects, want)
+	}
+}
+
 // What a server hands out as the subject may carry the white space of a
 // folded field; the subject mux shows, quotes and derives "Re:" and "Fwd:"
 // from does not.
 func TestSubjectFromTheServerIsTrimmed(t *testing.T) {
 	env := &imaplib.Envelope{Subject: " Angebot für die Größe\t"}
 	msgs := msgsFromIMAP([]*imaplib.Message{{Uid: 7, Envelope: env}})
-	if len(msgs) != 1 || msgs[0].Subject != "Angebot für die Größe" {
+	if len(msgs) != 1 {
+		t.Fatalf("%d messages, want 1", len(msgs))
+	}
+	if msgs[0].Subject != "Angebot für die Größe" {
 		t.Errorf("subject = %q", msgs[0].Subject)
 	}
 	if got := attachmentOrigin(&imaplib.Message{Uid: 7, Envelope: env}, "INBOX")["subject"]; got != "Angebot für die Größe" {

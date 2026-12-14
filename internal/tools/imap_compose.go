@@ -698,7 +698,7 @@ func newBoundary() string {
 // foldHeader renders one header field, folded before words that would take
 // the line past 78 characters (RFC 5322 2.2.3) — also before the first one,
 // which leaves the field name alone on its line: the place of an address or
-// a message ID too long to stand behind it. A subject never gets there,
+// a message ID too long to stand behind it. A subject does not get there,
 // encodeHeader keeps its words short enough. Folding replaces a space by CRLF
 // and that space, so unfolding restores the value exactly; only a single
 // word longer than a line stays unbroken.
@@ -797,13 +797,20 @@ func sanitizeHeaderValue(s string) string {
 	return strings.NewReplacer("\r", "", "\n", "").Replace(s)
 }
 
-// encodeHeader encodes a header value with RFC 2047 where it cannot stand as
-// it is: non-ASCII characters (B5), control characters, or a word too long
-// for a line — encoded-words are short and can be folded, a run of a thousand
-// characters without a space cannot. Not with mime.QEncoding: its words run
-// up to 75 characters, the first of them fits behind no field name, and
-// foldHeader would begin the field with a line break (see encodedWords).
+// encodeHeader encodes a subject with RFC 2047 where it cannot stand as it
+// is: non-ASCII characters (B5), control characters, or a word too long to
+// stand behind "Subject: " on a line of 78 characters — encoded-words are
+// short and can be folded, a run of a thousand characters without a space
+// cannot. Not with mime.QEncoding: its words run up to 75 characters, one
+// that long fits behind no field name, and foldHeader would begin the field
+// with a line break (see encodedWords).
+//
+// The subject of a reply or a forward is the one of a mail anybody can send,
+// and an encoded-word there may decode to bytes that are no UTF-8: they are
+// replaced, so that what goes out as utf-8 is utf-8.
 func encodeHeader(s string) string {
+	const longestWord = 78 - len("Subject: ")
+	s = strings.ToValidUTF8(s, "\uFFFD")
 	word := 0
 	for _, r := range s {
 		if r > 126 || r < 0x20 {
@@ -813,7 +820,7 @@ func encodeHeader(s string) string {
 			word = 0
 			continue
 		}
-		if word++; word > 70 {
+		if word++; word > longestWord {
 			return encodedWords(s)
 		}
 	}
@@ -831,8 +838,12 @@ func encodedWords(s string) string {
 	const chunk = 39 // bytes per word: 52 characters of base64, 64 with the frame
 	var words []string
 	for len(s) > 0 {
+		// Cut where a character begins: at most three bytes back. Bytes that
+		// begin none for longer than that are no UTF-8, and are cut where
+		// the word ends — going back further would end at a word of nothing,
+		// and at a loop that never gets through s.
 		n := min(chunk, len(s))
-		for n > 0 && n < len(s) && !utf8.RuneStart(s[n]) {
+		for back := 0; back < utf8.UTFMax-1 && n < len(s) && !utf8.RuneStart(s[n]); back++ {
 			n--
 		}
 		words = append(words, "=?utf-8?b?"+base64.StdEncoding.EncodeToString([]byte(s[:n]))+"?=")
