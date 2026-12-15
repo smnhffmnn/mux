@@ -1,32 +1,30 @@
 package tools
 
 import (
-	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log"
-	"math"
 	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
 	"net"
 	"net/mail"
+	"runtime/debug"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
 	imaplib "github.com/emersion/go-imap"
 	imapclient "github.com/emersion/go-imap/client"
-	"github.com/emersion/go-imap/commands"
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
@@ -42,17 +40,21 @@ const (
 // DefaultIMAPInstructions provides guidance for LLMs using IMAP tools.
 const DefaultIMAPInstructions = `IMAP mailbox with conversation threading. Conversations are grouped by subject.
 Conversation IDs are stable as long as the subject doesn't change.
-list_conversations reads a window of the newest 200 inbox messages; page backwards with offset (0, 200, 400 …).
+The tools work in the inbox unless folder names another folder (list_mailboxes shows them); a conversation ID is the same in every folder.
+list_conversations reads a window of the newest 200 messages of the folder; page backwards with offset (0, 200, 400 …).
 list_mailboxes reports messages/unseen per folder, so the number of pages can be computed.
-get/archive/delete/reply/forward locate a conversation beyond the window (newest 5000 messages, thread completed via subject search).
+get/archive/delete/move/reply/forward locate a conversation beyond the window (newest 5000 messages, thread completed via subject search).
 Each tool call opens a fresh IMAP connection (no persistent session).
-Archive/delete operations move messages to Archive/Trash folders.
+A uid belongs to the folder it was read in: pass that folder along with it.
+archive_conversation and delete_conversation move messages to the Archive and Trash folders; move_conversation files them in any folder or brings them back. Nothing is deleted for good. create_folder and delete_folder manage the folders; delete_folder takes empty folders only. An account without an Archive or Trash folder gets one through create_folder.
+get_conversation lists each message's attachments; get_attachment fetches one by the message's uid and the attachment's id.
 Replies and forwards act on the message given by uid (from list_conversations/get_conversation); drafts default to the latest message. A reply goes to that message's Reply-To (shown as replyTo where it differs from the sender, else its sender); reply_all adds everyone else on its To and Cc.
+create_draft writes a new message; a forward carries the original's attachments along. Files of your own go into attachments on every tool that writes mail.
 Draft creation saves to the Drafts folder and returns a draft_id (the draft's Message-ID) — it does NOT send.`
 
 // IMAPSendInstructions are appended to DefaultIMAPInstructions when the
 // connection may send (allow_send with smtp_host).
-const IMAPSendInstructions = `Sending is enabled: send_draft sends a draft by its draft_id; reply_send and forward_send compose and send in one step.
+const IMAPSendInstructions = `Sending is enabled: send_draft sends a draft by its draft_id; send_message, reply_send and forward_send compose and send in one step.
 Sent mail cannot be recalled. sent=true means the SMTP server accepted the message — never send it again, even when warnings report that the Sent copy or the draft cleanup failed.`
 
 // IMAP wraps an IMAP mailbox as MCP tools with conversation threading.
@@ -69,6 +71,9 @@ type IMAP struct {
 	// tlsRoots replaces the system roots when verifying the IMAP and SMTP
 	// servers. Only tests set it, to trust their own certificate.
 	tlsRoots *x509.CertPool
+	// withoutMove makes moves take the path of a server without MOVE. Only
+	// tests set it: their server always offers the extension.
+	withoutMove bool
 }
 
 // smtpSettings is the sending side of an IMAP connection.
@@ -135,71 +140,111 @@ func (im *IMAP) tlsConfig(serverName string) *tls.Config {
 // Tools returns the MCP tools for this IMAP connection. The send tools are
 // registered only when the connection may send.
 func (im *IMAP) Tools() []ToolDef {
+	folder := mcp.WithString("folder", mcp.Description(folderArgDescription))
 	tools := []ToolDef{
 		{
 			Tool: mcp.NewTool("list_conversations",
-				mcp.WithDescription("List IMAP inbox conversations grouped by thread. Reads a window of the newest 200 messages (offset 0); page backwards with offset 200, 400, … until list_mailboxes' message count is reached. Returns conversations with latest message, participants, and message count."),
+				mcp.WithDescription("List the conversations of a folder (default: the inbox), grouped by thread. Reads a window of the newest 200 messages (offset 0); page backwards with offset 200, 400, … until list_mailboxes' message count is reached. Returns conversations with latest message, participants, and message count."),
 				mcp.WithNumber("limit", mcp.Description("Max conversations to return (default: 20)")),
-				mcp.WithNumber("offset", mcp.Description("Skip this many of the newest inbox messages before reading the 200-message window (default: 0). Counts messages, not conversations — a thread can appear on two adjacent pages.")),
+				mcp.WithNumber("offset", mcp.Description("Skip this many of the newest messages before reading the 200-message window (default: 0). Counts messages, not conversations — a thread can appear on two adjacent pages.")),
+				mcp.WithString("folder", mcp.Description("Folder to list, as list_mailboxes names it (default: the inbox)")),
+				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: im.handleListConversations,
 		},
 		{
 			Tool: mcp.NewTool("get_conversation",
-				mcp.WithDescription("Get all messages in an IMAP conversation thread with full body text."),
+				mcp.WithDescription("Get all messages of a conversation in one folder with their text. Each message carries its uid — valid in this folder only; pass the same folder with it to the other tools — and its attachments (id, filename, contentType, size as transferred); fetch one with get_attachment. A message whose text is missing, incomplete or longer than what is shown says so in contentError."),
 				mcp.WithString("conversation_id", mcp.Required(), mcp.Description("Conversation ID")),
+				folder,
+				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: im.handleGetConversation,
 		},
 		{
 			Tool: mcp.NewTool("search_messages",
-				mcp.WithDescription("Search IMAP messages by text. Results grouped by conversation, IDs consistent with list_conversations."),
+				mcp.WithDescription("Search the messages of a folder (default: the inbox) by text. Results grouped by conversation, IDs consistent with list_conversations."),
 				mcp.WithString("query", mcp.Required(), mcp.Description("Search text (searched in subject and body)")),
 				mcp.WithNumber("limit", mcp.Description("Max conversations to return (default: 25)")),
+				mcp.WithString("folder", mcp.Description("Folder to search, as list_mailboxes names it (default: the inbox)")),
+				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: im.handleSearchMessages,
 		},
 		{
 			Tool: mcp.NewTool("list_mailboxes",
-				mcp.WithDescription("List all IMAP mailbox folders with their message and unseen counts."),
+				mcp.WithDescription("List all folders of the account with their message and unseen counts, their hierarchy delimiter and the attributes the server gives them (\\Drafts, \\Sent, \\Trash, \\Archive mark the folders with a role)."),
+				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: im.handleListMailboxes,
 		},
 		{
+			Tool: mcp.NewTool("list_attachments",
+				mcp.WithDescription("List the attachments of a message: id, filename, content type, size as transferred, inline flag. get_conversation reports the same list per message."),
+				mcp.WithNumber("uid", mcp.Required(), mcp.Description("UID of the message, from list_conversations (latestMessage.uid) or get_conversation in the same folder")),
+				mcp.WithString("folder", mcp.Description("Folder the message lies in, as list_mailboxes names it (default: the inbox)")),
+				mcp.WithReadOnlyHintAnnotation(true),
+			),
+			Handler: im.handleListAttachments,
+		},
+		{
+			Tool: mcp.NewTool("get_attachment",
+				mcp.WithDescription("Get the content of an attachment. The bytes are stored as a blob you fetch from mux (fields blob, blobUrl, blobRef); images up to 5 MB also come back as image content to look at. With output_file the bytes go to that path instead — the way to hand a file to an agent that shares a folder with the machine running mux but cannot reach mux's loopback listener. A stdio instance without a blob store returns contentBytes as base64 unless output_file names a path — up to 6 MiB; a larger attachment needs output_file with a path there. The result's size is the file's, and message names the mail it came from (folder, subject, sender): a uid means something only in its folder."),
+				mcp.WithNumber("uid", mcp.Required(), mcp.Description("UID of the message, from list_conversations (latestMessage.uid) or get_conversation")),
+				mcp.WithString("attachment_id", mcp.Required(), mcp.Description("Attachment id from get_conversation or list_attachments (the part's number in the message, e.g. \"2\" or \"1.2\")")),
+				mcp.WithString("folder", mcp.Description("Folder the message lies in, as list_mailboxes names it (default: the inbox)")),
+				mcp.WithString("output_file", mcp.Description("Save the attachment instead of returning a blob: an absolute path on the machine running mux (~/ expands to the home directory) — it must not exist, missing directories are created — or \"blob\" for a blob you fetch from mux.")),
+				// No read-only hint: with output_file the tool writes a file
+				// whose content a mail's sender chose. It adds one and never
+				// overwrites, so it is not destructive either.
+				mcp.WithDestructiveHintAnnotation(false),
+			),
+			Handler: im.handleGetAttachment,
+		},
+		{
 			Tool: mcp.NewTool("archive_conversation",
-				mcp.WithDescription("Archive an IMAP conversation (move to Archive or Trash folder)."),
+				mcp.WithDescription("Archive a conversation: move its messages to the Archive folder (on Gmail to All Mail; the result names the folder). An account without an Archive folder gets an error that says so — create one with create_folder; mail is never archived into Trash."),
 				mcp.WithString("conversation_id", mcp.Required(), mcp.Description("Conversation ID")),
+				folder,
 			),
 			Handler: im.handleArchiveConversation,
 		},
 		{
 			Tool: mcp.NewTool("delete_conversation",
-				mcp.WithDescription("Delete an IMAP conversation (move to Trash folder, not permanent)."),
+				mcp.WithDescription("Delete a conversation: move its messages to the Trash folder (not permanent; move_conversation with source_folder brings them back)."),
 				mcp.WithString("conversation_id", mcp.Required(), mcp.Description("Conversation ID")),
+				folder,
 			),
 			Handler: im.handleDeleteConversation,
 		},
 		{
-			Tool: mcp.NewTool("create_reply_draft",
-				mcp.WithDescription("Create a reply draft to a message of an IMAP conversation (default: the latest). Saved to Drafts, does NOT send. The reply goes to the message's Reply-To (its sender when it has none). Returns draft_id (the draft's Message-ID)."),
+			Tool: mcp.NewTool("move_conversation",
+				mcp.WithDescription("Move the messages of a conversation from one folder to another (default source: the inbox). Use it to file mail or to bring it back from Trash or Archive. Into the Drafts folder only drafts are moved (messages flagged \\Draft)."),
 				mcp.WithString("conversation_id", mcp.Required(), mcp.Description("Conversation ID")),
-				mcp.WithString("body", mcp.Required(), mcp.Description("Reply text (plain text)")),
-				mcp.WithBoolean("reply_all", mcp.Description("Also address everyone else on the message's To and Cc, except this account (default: false)")),
-				mcp.WithNumber("uid", mcp.Description(uidDescription+" (default: the latest message of the conversation)")),
+				mcp.WithString("folder", mcp.Required(), mcp.Description("Target folder, as list_mailboxes names it")),
+				mcp.WithString("source_folder", mcp.Description("Folder to move from (default: the inbox)")),
+				mcp.WithBoolean("create", mcp.Description("Create the target folder when it does not exist (default: false)")),
 			),
-			Handler: im.handleCreateReplyDraft,
+			Handler: im.handleMoveConversation,
 		},
 		{
-			Tool: mcp.NewTool("create_forward_draft",
-				mcp.WithDescription("Create a forward draft of a message of an IMAP conversation (default: the latest). Saved to Drafts, does NOT send. Forwards the message's text only — attachments are not included. Returns draft_id (the draft's Message-ID)."),
-				mcp.WithString("conversation_id", mcp.Required(), mcp.Description("Conversation ID")),
-				mcp.WithString("to", mcp.Required(), mcp.Description("Recipient email address(es), comma-separated for multiple")),
-				mcp.WithString("body", mcp.Description("Optional comment to include above the forwarded message")),
-				mcp.WithNumber("uid", mcp.Description(uidDescription+" (default: the latest message of the conversation)")),
+			Tool: mcp.NewTool("create_folder",
+				mcp.WithDescription("Create a folder and subscribe to it. A subfolder is written with the hierarchy delimiter list_mailboxes shows (Projects/2026, or INBOX.Projects on accounts that keep every folder below the inbox). A folder that already exists is reported as such, not as an error."),
+				mcp.WithString("name", mcp.Required(), mcp.Description("Full name of the folder, as list_mailboxes would show it")),
+				mcp.WithDestructiveHintAnnotation(false),
 			),
-			Handler: im.handleCreateForwardDraft,
+			Handler: im.handleCreateFolder,
+		},
+		{
+			Tool: mcp.NewTool("delete_folder",
+				mcp.WithDescription("Delete an empty folder. A folder that still holds messages or subfolders is refused — move the messages first (move_conversation, delete_conversation) —, and so are the inbox and the folders with a role (Drafts, Sent, Trash, Archive, and whatever the server marks as Junk, All, Flagged or Important): mux deletes no mail for good."),
+				mcp.WithString("name", mcp.Required(), mcp.Description("Name of the folder, as list_mailboxes shows it")),
+				mcp.WithDestructiveHintAnnotation(true),
+			),
+			Handler: im.handleDeleteFolder,
 		},
 	}
+	tools = append(tools, im.draftTools()...)
 	if im.smtp != nil {
 		tools = append(tools, im.sendTools()...)
 	}
@@ -208,13 +253,17 @@ func (im *IMAP) Tools() []ToolDef {
 
 // --- IMAP client helpers ---
 
-// connect creates a new IMAP TLS connection, respecting context for cancellation (C10).
-func (im *IMAP) connect(ctx context.Context) (*imapclient.Client, error) {
+// connect creates a new IMAP TLS connection, bound to ctx from the first byte
+// on: when ctx ends, the connection is closed, which ends what the client is
+// waiting for — the greeting, the answer to a command, the logout. go-imap
+// takes no context, and without the binding a server that stops answering
+// would hold a tool call for good. One wait the closed connection does not
+// end: the go-ahead for a literal (awaited deals with it). The caller calls
+// release once it is done with the connection; it closes it.
+func (im *IMAP) connect(ctx context.Context) (c *imapclient.Client, release func(), err error) {
 	addr := fmt.Sprintf("%s:%d", im.host, im.port)
 
 	var rawConn net.Conn
-	var err error
-
 	if im.dialer != nil {
 		rawConn, err = im.dialer.DialContext(ctx, "tcp", addr)
 	} else {
@@ -222,21 +271,68 @@ func (im *IMAP) connect(ctx context.Context) (*imapclient.Client, error) {
 		rawConn, err = d.DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("dial %s: %w", addr, err)
+		return nil, nil, fmt.Errorf("dial %s: %w", addr, err)
+	}
+	// go-imap sets a deadline on the connection before every command — to
+	// clear it, as long as no timeout is configured — and gives the command
+	// up when that fails. A connection through an SSH tunnel knows no
+	// deadlines and says so with an error; nothing is lost by not having
+	// them, since the context ends the connection.
+	rawConn = deadlineTolerant{rawConn}
+	stop := context.AfterFunc(ctx, func() { rawConn.Close() })
+	release = func() {
+		stop()
+		rawConn.Close() // after the logout; a second Close is harmless
 	}
 
 	tlsConn := tls.Client(rawConn, im.tlsConfig(im.host))
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		release()
 		rawConn.Close()
-		return nil, fmt.Errorf("TLS handshake: %w", err)
+		return nil, nil, fmt.Errorf("TLS handshake: %w", err)
 	}
 
-	c, err := imapclient.New(tlsConn)
+	c, err = imapclient.New(tlsConn)
 	if err != nil {
+		release()
 		tlsConn.Close()
-		return nil, fmt.Errorf("IMAP init: %w", err)
+		if ctx.Err() != nil {
+			err = context.Cause(ctx)
+		}
+		return nil, nil, fmt.Errorf("waiting for the IMAP server's greeting: %w", err)
 	}
-	return c, nil
+	return c, release, nil
+}
+
+// logout ends the session politely, unless the connection is gone already.
+// Then there is no one to say goodbye to — and where a call was given up
+// with it (awaited), a goroutine of the library is still parked on it, which
+// nothing else may write past.
+func logout(c *imapclient.Client) {
+	select {
+	case <-c.LoggedOut():
+	default:
+		_ = c.Logout()
+	}
+}
+
+// deadlineTolerant is a connection on which a deadline that cannot be set is
+// not an error.
+type deadlineTolerant struct{ net.Conn }
+
+func (c deadlineTolerant) SetDeadline(t time.Time) error {
+	_ = c.Conn.SetDeadline(t)
+	return nil
+}
+
+func (c deadlineTolerant) SetReadDeadline(t time.Time) error {
+	_ = c.Conn.SetReadDeadline(t)
+	return nil
+}
+
+func (c deadlineTolerant) SetWriteDeadline(t time.Time) error {
+	_ = c.Conn.SetWriteDeadline(t)
+	return nil
 }
 
 // Verify connects and logs in, then logs out — the connection test's way to
@@ -245,39 +341,118 @@ func (im *IMAP) connect(ctx context.Context) (*imapclient.Client, error) {
 // also signs in to its SMTP server, so a wrong host or a password that only
 // works for IMAP shows up here and not on the first send.
 func (im *IMAP) Verify(ctx context.Context) error {
-	c, err := im.connect(ctx)
-	if err != nil {
-		return err
-	}
-	defer c.Logout()
-
-	if err := c.Login(im.user, im.password); err != nil {
-		return fmt.Errorf("login as %s: %w", im.user, err)
-	}
-	if im.smtp != nil {
-		sc, err := im.dialSMTP(ctx)
-		if err != nil {
-			return err
+	return im.session(ctx, func(*imapclient.Client) error {
+		if im.smtp != nil {
+			sc, err := im.dialSMTP(ctx)
+			if err != nil {
+				return err
+			}
+			defer sc.close()
+			_ = sc.Quit()
 		}
-		defer sc.close()
-		_ = sc.Quit()
-	}
-	return nil
+		return nil
+	})
 }
 
-// withClient connects, logs in, runs fn, then logs out.
+// withClient connects, logs in, runs fn, then logs out. The connection lives
+// no longer than ctx (connect).
 func (im *IMAP) withClient(ctx context.Context, fn func(*imapclient.Client) (*mcp.CallToolResult, error)) (*mcp.CallToolResult, error) {
-	c, err := im.connect(ctx)
+	var (
+		res   *mcp.CallToolResult
+		fnErr error
+	)
+	err := im.session(ctx, func(c *imapclient.Client) error {
+		res, fnErr = fn(c)
+		return nil
+	})
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("IMAP connect failed: %v", err)), nil
+		return mcp.NewToolResultError(err.Error()), nil
 	}
-	defer c.Logout()
+	return res, fnErr
+}
 
-	if err := c.Login(im.user, im.password); err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("IMAP login failed: %v", err)), nil
+// session connects, logs in, runs fn and logs out.
+func (im *IMAP) session(ctx context.Context, fn func(*imapclient.Client) error) error {
+	c, release, err := im.connect(ctx)
+	if err != nil {
+		return fmt.Errorf("IMAP connect failed: %w", err)
 	}
+	defer release()
+	defer logout(c)
 
+	// A password outside ASCII travels as a literal (awaited).
+	if _, err := awaited(c, func() (struct{}, error) { return struct{}{}, c.Login(im.user, im.password) }); err != nil {
+		return fmt.Errorf("IMAP login failed: login as %s: %w", im.user, err)
+	}
 	return fn(c)
+}
+
+// awaited runs one call into go-imap that may have to send a literal — an
+// APPEND, a SEARCH for text outside ASCII, a LOGIN with such a password —
+// and returns when the call does, or when the connection is gone.
+//
+// It is needed for one wait. Before a literal goes out, go-imap waits for
+// the server's go-ahead on a channel that only an answer from the server
+// feeds. Closing the connection ends every other wait in the library; this
+// one it does not, so a server that falls silent at that moment would hold
+// the call for good, whatever its context says. The call therefore runs in a
+// goroutine of its own, and awaited watches the connection, which ends with
+// the context (connect). When it is gone and the call has not come back,
+// awaited returns errConnectionGone and leaves the goroutine parked.
+//
+// After errConnectionGone the client must not be used again: the parked
+// goroutine is still inside it. logout knows; callers that go on working
+// after a failed step ask connectionGone first.
+func awaited[T any](c *imapclient.Client, call func() (T, error)) (T, error) {
+	type outcome struct {
+		value T
+		err   error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		// This goroutine is not the tool call's: a panic in it would end
+		// the process, past the recovery every tool call runs under.
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[imap] panic in a call to the IMAP library: %v\n%s", r, debug.Stack())
+				var zero T
+				done <- outcome{zero, fmt.Errorf("internal error in the IMAP library: %v", r)}
+			}
+		}()
+		value, err := call()
+		done <- outcome{value, err}
+	}()
+	select {
+	case o := <-done:
+		return o.value, o.err
+	case <-c.LoggedOut():
+	}
+	select {
+	case o := <-done: // it had finished just as the connection went
+		return o.value, o.err
+	case <-time.After(awaitGrace):
+		var zero T
+		return zero, errConnectionGone
+	}
+}
+
+// awaitGrace is how long awaited gives a call to notice that its connection
+// is gone: a call that was waiting for an answer returns at once with the
+// connection's error, and that error is the better one to report.
+const awaitGrace = time.Second
+
+// errConnectionGone marks a call given up because its connection ended
+// before the server answered.
+var errConnectionGone = errors.New("the connection ended before the server answered")
+
+// connectionGone reports whether the client's connection has ended.
+func connectionGone(c *imapclient.Client) bool {
+	select {
+	case <-c.LoggedOut():
+		return true
+	default:
+		return false
+	}
 }
 
 // envelopeWindow computes the sequence-number range of one page of the newest
@@ -354,10 +529,12 @@ func fetchEnvelopeSet(c *imapclient.Client, seqSet *imaplib.SeqSet, byUID bool) 
 	return result, nil
 }
 
-// fetchBodies fetches full message bodies by UID and extracts text content (B4: MIME decoding).
-func fetchBodies(c *imapclient.Client, uids []uint32) (map[uint32]string, error) {
+// fetchBodies fetches full messages by UID and extracts their text (B4: MIME
+// decoding) — the way for a message whose structure the server does not
+// report. cut names the messages whose text does not reach its end.
+func fetchBodies(c *imapclient.Client, uids []uint32) (bodies map[uint32]string, cut map[uint32]bool, err error) {
 	if len(uids) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	seqSet := new(imaplib.SeqSet)
@@ -374,38 +551,53 @@ func fetchBodies(c *imapclient.Client, uids []uint32) (map[uint32]string, error)
 		done <- c.UidFetch(seqSet, []imaplib.FetchItem{section.FetchItem(), imaplib.FetchUid}, messages)
 	}()
 
-	bodies := make(map[uint32]string)
+	bodies = make(map[uint32]string)
+	cut = make(map[uint32]bool)
 	for msg := range messages {
 		if body := msg.GetBody(section); body != nil {
-			text := extractTextFromMessage(body)
+			text, wasCut := extractText(body)
 			if text != "" {
 				bodies[msg.Uid] = text
+				cut[msg.Uid] = wasCut
 			}
 		}
 	}
 	if err := <-done; err != nil {
-		return bodies, fmt.Errorf("UID FETCH bodies: %w", err)
+		return bodies, cut, fmt.Errorf("UID FETCH bodies: %w", err)
 	}
 
-	return bodies, nil
+	return bodies, cut, nil
 }
 
 // extractTextFromMessage parses an RFC822 message and extracts the text/plain body.
 // Handles multipart MIME messages and content-transfer-encoding.
 func extractTextFromMessage(r io.Reader) string {
+	text, _ := extractText(r)
+	return text
+}
+
+// extractText is extractTextFromMessage with the word on its limits: cut
+// reports that the text does not reach its end — the message was longer
+// than the imapBodyMaxSize read of it, or its text longer than the
+// imapTextMaxSize kept.
+func extractText(r io.Reader) (text string, cut bool) {
 	// Buffer the entire message first so we can fall back to raw content on parse failure.
-	raw, err := io.ReadAll(io.LimitReader(r, imapBodyMaxSize))
+	raw, err := io.ReadAll(io.LimitReader(r, imapBodyMaxSize+1))
 	if err != nil || len(raw) == 0 {
-		return ""
+		return "", false
+	}
+	truncated := len(raw) > imapBodyMaxSize
+	if truncated {
+		raw = raw[:imapBodyMaxSize]
 	}
 
 	msg, err := mail.ReadMessage(strings.NewReader(string(raw)))
 	if err != nil {
 		// Not a valid RFC822 message — return raw content as fallback
 		if len(raw) > imapTextMaxSize {
-			raw = raw[:imapTextMaxSize]
+			return string(raw[:imapTextMaxSize]), true
 		}
-		return string(raw)
+		return string(raw), truncated
 	}
 
 	ct := msg.Header.Get("Content-Type")
@@ -417,25 +609,46 @@ func extractTextFromMessage(r io.Reader) string {
 	if strings.HasPrefix(mediaType, "multipart/") {
 		boundary := params["boundary"]
 		if boundary != "" {
-			if text := extractFromMultipart(msg.Body, boundary); text != "" {
-				return text
+			if text, cut := extractFromMultipart(msg.Body, boundary); text != "" {
+				return text, cut
 			}
 		}
 		// Multipart but no text part found — return empty
-		return ""
+		return "", false
 	}
 
 	// Single-part message
 	encoding := msg.Header.Get("Content-Transfer-Encoding")
-	reader := decodeTransferEncoding(msg.Body, encoding)
-	data, _ := io.ReadAll(io.LimitReader(reader, imapTextMaxSize))
-	return string(data)
+	data, partCut := readTextLimited(decodeTransferEncoding(msg.Body, encoding))
+	cut = partCut || truncated
+	if cut {
+		data = withoutCutRune(data)
+	}
+	text = decodeCharset(data, params["charset"])
+	if mediaType == "text/html" {
+		text = stripHTMLTags(text)
+	}
+	return text, cut
+}
+
+// readTextLimited reads a text part up to imapTextMaxSize. cut reports that
+// the part goes on — past the limit, or past the end of what was read of the
+// message (the reader then fails before the part's end).
+func readTextLimited(r io.Reader) (data []byte, cut bool) {
+	data, err := io.ReadAll(io.LimitReader(r, imapTextMaxSize+1))
+	if len(data) > imapTextMaxSize {
+		return data[:imapTextMaxSize], true
+	}
+	return data, err != nil
 }
 
 // extractFromMultipart walks MIME parts to find text/plain content.
-func extractFromMultipart(r io.Reader, boundary string) string {
+func extractFromMultipart(r io.Reader, boundary string) (text string, cut bool) {
 	mr := multipart.NewReader(r, boundary)
-	var htmlFallback string
+	var (
+		htmlFallback string
+		htmlCut      bool
+	)
 
 	for {
 		part, err := mr.NextPart()
@@ -452,8 +665,8 @@ func extractFromMultipart(r io.Reader, boundary string) string {
 		if strings.HasPrefix(mediaType, "multipart/") {
 			// Nested multipart
 			if b := params["boundary"]; b != "" {
-				if text := extractFromMultipart(part, b); text != "" {
-					return text
+				if text, cut := extractFromMultipart(part, b); text != "" {
+					return text, cut
 				}
 			}
 			continue
@@ -461,20 +674,24 @@ func extractFromMultipart(r io.Reader, boundary string) string {
 
 		if mediaType == "text/plain" {
 			encoding := part.Header.Get("Content-Transfer-Encoding")
-			reader := decodeTransferEncoding(part, encoding)
-			data, _ := io.ReadAll(io.LimitReader(reader, imapTextMaxSize))
-			return string(data)
+			data, cut := readTextLimited(decodeTransferEncoding(part, encoding))
+			if cut {
+				data = withoutCutRune(data)
+			}
+			return decodeCharset(data, params["charset"]), cut
 		}
 
 		if mediaType == "text/html" && htmlFallback == "" {
 			encoding := part.Header.Get("Content-Transfer-Encoding")
-			reader := decodeTransferEncoding(part, encoding)
-			data, _ := io.ReadAll(io.LimitReader(reader, imapTextMaxSize))
-			htmlFallback = stripHTMLTags(string(data))
+			data, cut := readTextLimited(decodeTransferEncoding(part, encoding))
+			if cut {
+				data = withoutCutRune(data)
+			}
+			htmlFallback, htmlCut = stripHTMLTags(decodeCharset(data, params["charset"])), cut
 		}
 	}
 
-	return htmlFallback
+	return htmlFallback, htmlCut
 }
 
 // decodeTransferEncoding wraps a reader with content-transfer-encoding decoding.
@@ -489,21 +706,68 @@ func decodeTransferEncoding(r io.Reader, encoding string) io.Reader {
 	}
 }
 
-// stripHTMLTags is a basic HTML tag stripper for text fallback.
+// stripHTMLTags reduces HTML to the text a reader would see: tags are
+// dropped, and with them what <script> and <style> enclose — code and
+// styling, which a mail may also use to hide text from the eye but not from
+// whoever reads the source —, and character references (&amp;, &#228;) are
+// resolved.
 func stripHTMLTags(s string) string {
 	var b strings.Builder
-	inTag := false
-	for _, r := range s {
-		switch {
-		case r == '<':
-			inTag = true
-		case r == '>':
-			inTag = false
-		case !inTag:
-			b.WriteRune(r)
+	for {
+		open := strings.IndexByte(s, '<')
+		if open < 0 {
+			b.WriteString(s)
+			break
+		}
+		b.WriteString(s[:open])
+		closing := strings.IndexByte(s[open:], '>')
+		if closing < 0 {
+			break // an unfinished tag ends the text
+		}
+		name := s[open+1 : open+closing]
+		s = s[open+closing+1:]
+		if i := strings.IndexAny(name, " \t\r\n/"); i >= 0 {
+			name = name[:i]
+		}
+		// EqualFold on these ASCII names matches no other letters; lowering
+		// the tag first would ("İ" lowers to "i").
+		isScript, isStyle := strings.EqualFold(name, "script"), strings.EqualFold(name, "style")
+		if isScript || isStyle {
+			name = "script"
+			if isStyle {
+				name = "style"
+			}
+			// Up to the element's own end tag, whatever stands in between —
+			// a "<" in a script is not a tag.
+			end := indexEndTag(s, name)
+			if end < 0 {
+				break
+			}
+			s = s[end:]
 		}
 	}
-	return strings.TrimSpace(b.String())
+	return strings.TrimSpace(html.UnescapeString(b.String()))
+}
+
+// indexEndTag finds the end tag of the element name ("</name", in any case)
+// in s. The comparison is made on s itself: lowering s first would move the
+// positions, since some letters change their length in bytes with their
+// case.
+func indexEndTag(s, name string) int {
+	for from := 0; ; {
+		i := strings.Index(s[from:], "</")
+		if i < 0 {
+			return -1
+		}
+		at := from + i
+		if rest := s[at+2:]; len(rest) >= len(name) && strings.EqualFold(rest[:len(name)], name) {
+			// The name has to end there: "</scripts>" is not the end tag.
+			if after := rest[len(name):]; after == "" || strings.ContainsRune(" \t\r\n/>", rune(after[0])) {
+				return at
+			}
+		}
+		from = at + 2
+	}
 }
 
 // --- Threading ---
@@ -533,7 +797,7 @@ func msgsFromIMAP(messages []*imaplib.Message) []imapMsg {
 			UID:       msg.Uid,
 			MessageID: normalizeMessageID(env.MessageId),
 			InReplyTo: normalizeMessageID(env.InReplyTo),
-			Subject:   env.Subject,
+			Subject:   strings.TrimSpace(env.Subject), // a folded field may arrive with its fold's space
 			Date:      env.Date,
 			Flags:     msg.Flags,
 		}
@@ -677,6 +941,12 @@ type imapMessageFull struct {
 	Body       string   `json:"body"`
 	IsRead     bool     `json:"isRead"`
 	IsFlagged  bool     `json:"isFlagged"`
+	// Attachments are the parts of the message that are not its text;
+	// get_attachment fetches one by the message's UID and the entry's ID.
+	Attachments []imapAttachmentInfo `json:"attachments,omitempty"`
+	// ContentError says that body and attachments are missing because they
+	// could not be fetched, not because the message has none.
+	ContentError string `json:"contentError,omitempty"`
 }
 
 func buildConversations(groups map[string][]imapMsg, limit int) []imapConversation {
@@ -693,7 +963,7 @@ func buildConversations(groups map[string][]imapMsg, limit int) []imapConversati
 		return entries[i].latest.After(entries[j].latest)
 	})
 
-	var result []imapConversation
+	result := []imapConversation{} // an empty folder is an empty list, not null
 	for _, e := range entries {
 		if len(result) >= limit {
 			break
@@ -773,8 +1043,14 @@ func (im *IMAP) handleListConversations(ctx context.Context, req mcp.CallToolReq
 		offset = uint32(v)
 	}
 
+	folderArg := req.GetString("folder", "")
+
 	return im.withClient(ctx, func(c *imapclient.Client) (*mcp.CallToolResult, error) {
-		rawMsgs, _, err := fetchEnvelopesWindow(c, "INBOX", offset, imapFetchLimit)
+		mailbox, err := sourceFolder(c, folderArg)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		rawMsgs, _, err := fetchEnvelopesWindow(c, mailbox, offset, imapFetchLimit)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -792,9 +1068,14 @@ func (im *IMAP) handleGetConversation(ctx context.Context, req mcp.CallToolReque
 	if convID == "" {
 		return mcp.NewToolResultError("conversation_id is required"), nil
 	}
+	folderArg := req.GetString("folder", "")
 
 	return im.withClient(ctx, func(c *imapclient.Client) (*mcp.CallToolResult, error) {
-		thread, err := im.findConversation(c, convID)
+		mailbox, err := sourceFolder(c, folderArg)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		thread, err := im.findConversation(c, mailbox, convID)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -803,25 +1084,37 @@ func (im *IMAP) handleGetConversation(ctx context.Context, req mcp.CallToolReque
 		for i, m := range thread {
 			uids[i] = m.UID
 		}
-		bodies, err := fetchBodies(c, uids)
+		contents, err := fetchContents(c, uids)
 		if err != nil {
 			log.Printf("[imap] Warning: body fetch partially failed: %v", err)
 		}
 
 		var fullMsgs []imapMessageFull
 		for _, m := range thread {
+			content, fetched := contents[m.UID]
+			// Said in the result: an empty or shortened body would read
+			// as what the message says.
+			contentError := content.incomplete
+			if !fetched {
+				contentError = "the text and the attachments of this message could not be read"
+				if err != nil {
+					contentError += ": " + err.Error()
+				}
+			}
 			fullMsgs = append(fullMsgs, imapMessageFull{
-				UID:        m.UID,
-				Sender:     m.From,
-				SenderName: m.FromName,
-				ReplyTo:    distinctReplyTo(m),
-				To:         m.To,
-				CC:         m.CC,
-				Date:       m.Date.Format(time.RFC3339),
-				Subject:    m.Subject,
-				Body:       bodies[m.UID],
-				IsRead:     hasFlag(m.Flags, imaplib.SeenFlag),
-				IsFlagged:  hasFlag(m.Flags, imaplib.FlaggedFlag),
+				ContentError: contentError,
+				UID:          m.UID,
+				Sender:       m.From,
+				SenderName:   m.FromName,
+				ReplyTo:      distinctReplyTo(m),
+				To:           m.To,
+				CC:           m.CC,
+				Date:         m.Date.Format(time.RFC3339),
+				Subject:      m.Subject,
+				Body:         content.text,
+				IsRead:       hasFlag(m.Flags, imaplib.SeenFlag),
+				IsFlagged:    hasFlag(m.Flags, imaplib.FlaggedFlag),
+				Attachments:  content.attachments,
 			})
 		}
 
@@ -841,10 +1134,16 @@ func (im *IMAP) handleSearchMessages(ctx context.Context, req mcp.CallToolReques
 		limit = int(v)
 	}
 
+	folderArg := req.GetString("folder", "")
+
 	return im.withClient(ctx, func(c *imapclient.Client) (*mcp.CallToolResult, error) {
+		mailbox, err := sourceFolder(c, folderArg)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		// The newest window is threaded completely (consistent with list_conversations);
 		// matches older than the window are fetched by UID and threaded among themselves.
-		rawMsgs, err := fetchEnvelopes(c, "INBOX", imapFetchLimit)
+		rawMsgs, err := fetchEnvelopes(c, mailbox, imapFetchLimit)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -852,7 +1151,7 @@ func (im *IMAP) handleSearchMessages(ctx context.Context, req mcp.CallToolReques
 		// SEARCH runs server-side over the whole mailbox.
 		criteria := imaplib.NewSearchCriteria()
 		criteria.Text = []string{query}
-		matchedUIDs, err := c.UidSearch(criteria)
+		matchedUIDs, err := awaited(c, func() ([]uint32, error) { return c.UidSearch(criteria) })
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("SEARCH failed: %v", err)), nil
 		}
@@ -906,22 +1205,13 @@ func (im *IMAP) handleSearchMessages(ctx context.Context, req mcp.CallToolReques
 
 func (im *IMAP) handleListMailboxes(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	return im.withClient(ctx, func(c *imapclient.Client) (*mcp.CallToolResult, error) {
-		mailboxes := make(chan *imaplib.MailboxInfo, 50)
-		done := make(chan error, 1)
-		go func() {
-			done <- c.List("", "*", mailboxes)
-		}()
-
-		var infos []*imaplib.MailboxInfo
-		for mbox := range mailboxes {
-			infos = append(infos, mbox)
-		}
-		if err := <-done; err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("LIST failed: %v", err)), nil
+		boxes, err := listAllMailboxes(c)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
 		}
 
 		var result []map[string]any
-		for _, mbox := range infos {
+		for _, mbox := range boxes.boxes {
 			entry := map[string]any{
 				"name":       mbox.Name,
 				"delimiter":  string(mbox.Delimiter),
@@ -932,6 +1222,8 @@ func (im *IMAP) handleListMailboxes(ctx context.Context, _ mcp.CallToolRequest) 
 				if st, err := c.Status(mbox.Name, []imaplib.StatusItem{imaplib.StatusMessages, imaplib.StatusUnseen}); err == nil {
 					entry["messages"] = st.Messages
 					entry["unseen"] = st.Unseen
+				} else {
+					entry["statusError"] = err.Error()
 				}
 			}
 			result = append(result, entry)
@@ -941,509 +1233,20 @@ func (im *IMAP) handleListMailboxes(ctx context.Context, _ mcp.CallToolRequest) 
 	})
 }
 
-func (im *IMAP) handleArchiveConversation(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	convID, _ := req.RequireString("conversation_id")
-	if convID == "" {
-		return mcp.NewToolResultError("conversation_id is required"), nil
-	}
-
-	return im.withClient(ctx, func(c *imapclient.Client) (*mcp.CallToolResult, error) {
-		thread, err := im.findConversation(c, convID)
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-
-		// Find archive folder before re-selecting
-		archiveFolder := findFolder(c, "Archive", "INBOX.Archive", "Archives", "Archiv")
-		if archiveFolder == "" {
-			archiveFolder = findFolder(c, "Trash", "INBOX.Trash", "Deleted Messages")
-		}
-		if archiveFolder == "" {
-			return mcp.NewToolResultError("no Archive or Trash folder found"), nil
-		}
-
-		// Re-select INBOX in read-write mode
-		if _, err := c.Select("INBOX", false); err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("SELECT INBOX (rw): %v", err)), nil
-		}
-
-		seqSet := uidSeqSet(thread)
-
-		if err := c.UidCopy(seqSet, archiveFolder); err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("COPY to %s failed: %v", archiveFolder, err)), nil
-		}
-
-		// Mark as deleted and expunge (C8: only our UIDs are marked)
-		if err := removeUIDs(c, seqSet); err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-
-		return imapJSONResult(map[string]any{
-			"archived": len(thread),
-			"folder":   archiveFolder,
-		})
-	})
-}
-
-// handleDeleteConversation moves messages to Trash instead of permanent deletion (C9).
-func (im *IMAP) handleDeleteConversation(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	convID, _ := req.RequireString("conversation_id")
-	if convID == "" {
-		return mcp.NewToolResultError("conversation_id is required"), nil
-	}
-
-	return im.withClient(ctx, func(c *imapclient.Client) (*mcp.CallToolResult, error) {
-		thread, err := im.findConversation(c, convID)
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-
-		// Find Trash folder
-		trashFolder := findFolder(c, "Trash", "INBOX.Trash", "Deleted Messages", "Deleted Items", "Papierkorb")
-		if trashFolder == "" {
-			return mcp.NewToolResultError("Trash folder not found"), nil
-		}
-
-		// Re-select INBOX in read-write mode
-		if _, err := c.Select("INBOX", false); err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("SELECT INBOX (rw): %v", err)), nil
-		}
-
-		seqSet := uidSeqSet(thread)
-
-		// Copy to Trash, then remove from INBOX
-		if err := c.UidCopy(seqSet, trashFolder); err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("COPY to %s failed: %v", trashFolder, err)), nil
-		}
-
-		if err := removeUIDs(c, seqSet); err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-
-		return imapJSONResult(map[string]any{
-			"deleted": len(thread),
-			"folder":  trashFolder,
-		})
-	})
-}
-
-func (im *IMAP) handleCreateReplyDraft(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	convID, _ := req.RequireString("conversation_id")
-	body, _ := req.RequireString("body")
-	if convID == "" || body == "" {
-		return mcp.NewToolResultError("conversation_id and body are required"), nil
-	}
-	replyAll := req.GetBool("reply_all", false)
-	uid, err := uidArg(req, false)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-
-	return im.withClient(ctx, func(c *imapclient.Client) (*mcp.CallToolResult, error) {
-		m, err := im.prepareReply(c, convID, body, replyAll, uid)
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-		raw, msgID := im.compose(m)
-		folder, err := appendDraft(c, raw)
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-
-		return imapJSONResult(map[string]any{
-			"status":   "draft_created",
-			"draft_id": msgID,
-			"folder":   folder,
-			"reply_to": strings.Join(m.To, ", "),
-			"to":       m.To,
-			"cc":       m.Cc,
-			"subject":  m.Subject,
-		})
-	})
-}
-
-func (im *IMAP) handleCreateForwardDraft(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	convID, _ := req.RequireString("conversation_id")
-	to, _ := req.RequireString("to")
-	if convID == "" || to == "" {
-		return mcp.NewToolResultError("conversation_id and to are required"), nil
-	}
-	comment := req.GetString("body", "")
-	uid, err := uidArg(req, false)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-
-	return im.withClient(ctx, func(c *imapclient.Client) (*mcp.CallToolResult, error) {
-		m, err := im.prepareForward(c, convID, to, comment, uid)
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-		raw, msgID := im.compose(m)
-		folder, err := appendDraft(c, raw)
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-
-		return imapJSONResult(map[string]any{
-			"status":   "draft_created",
-			"draft_id": msgID,
-			"folder":   folder,
-			"to":       to,
-			"subject":  m.Subject,
-		})
-	})
-}
-
-// --- Composing ---
-
-// uidDescription documents the uid argument of the reply and forward tools.
-const uidDescription = "UID of the message to act on, from list_conversations (latestMessage.uid) or get_conversation"
-
-// uidArg reads the uid argument: 0 when it is optional and absent (or null).
-// A UID is a whole number from 1 to 2^32-1; a fraction is refused rather than
-// truncated to another message.
-func uidArg(req mcp.CallToolRequest, required bool) (uint32, error) {
-	raw, ok := req.GetArguments()["uid"]
-	if !ok || raw == nil {
-		if required {
-			return 0, fmt.Errorf("uid is required: the UID of the message to act on, from list_conversations or get_conversation — a message sent at once needs a fixed target")
-		}
-		return 0, nil
-	}
-	bad := fmt.Errorf("uid must be a message UID from list_conversations or get_conversation, got %v", raw)
-	var v int64
-	switch n := raw.(type) {
-	case float64:
-		if n != math.Trunc(n) || n < 1 || n > math.MaxUint32 {
-			return 0, bad
-		}
-		v = int64(n)
-	case int:
-		v = int64(n)
-	case int64:
-		v = n
-	case json.Number:
-		i, err := n.Int64()
-		if err != nil {
-			return 0, bad
-		}
-		v = i
-	case string:
-		i, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
-		if err != nil {
-			return 0, bad
-		}
-		v = i
-	default:
-		return 0, fmt.Errorf("uid must be a number, got %T", raw)
-	}
-	if v < 1 || v > math.MaxUint32 {
-		return 0, bad
-	}
-	return uint32(v), nil
-}
-
-// pickMessage returns the index of the message with the given UID in a
-// conversation, the latest when uid is 0. Choosing by UID keeps a reply away
-// from a message that only joined the conversation by subject or by a Date
-// header its sender set.
-func pickMessage(thread []imapMsg, convID string, uid uint32) (int, error) {
-	if uid == 0 {
-		return len(thread) - 1, nil
-	}
-	for i, m := range thread {
-		if m.UID == uid {
-			return i, nil
-		}
-	}
-	return 0, fmt.Errorf("message %d is not part of conversation %s", uid, convID)
-}
-
-// distinctReplyTo is a message's Reply-To where it differs from its sender —
-// servers report the sender there when the header is absent.
-func distinctReplyTo(m imapMsg) []string {
-	if len(m.ReplyTo) == 0 || (len(m.ReplyTo) == 1 && strings.EqualFold(m.ReplyTo[0], m.From)) {
-		return nil
-	}
-	return m.ReplyTo
-}
-
-// outgoingMail is a plain-text message before it is encoded: a draft or a
-// message to send.
-type outgoingMail struct {
-	To, Cc     []string // bare addresses
-	Subject    string
-	InReplyTo  string
-	References string
-	Body       string
-}
-
-// recipients returns every envelope recipient of m.
-func (m outgoingMail) recipients() []string {
-	return append(append([]string{}, m.To...), m.Cc...)
-}
-
-// prepareReply builds the reply to a message of a conversation — the one
-// with the given UID, the latest when uid is 0 —, threaded on the chain up to
-// that message and addressed by replyRecipients.
-func (im *IMAP) prepareReply(c *imapclient.Client, convID, body string, replyAll bool, uid uint32) (outgoingMail, error) {
-	thread, err := im.findConversation(c, convID)
-	if err != nil {
-		return outgoingMail{}, err
-	}
-	idx, err := pickMessage(thread, convID, uid)
-	if err != nil {
-		return outgoingMail{}, err
-	}
-	latest := thread[idx]
-
-	subject := latest.Subject
-	if !strings.HasPrefix(strings.ToLower(subject), "re:") {
-		subject = "Re: " + subject
-	}
-
-	// Build References from thread Message-IDs (B6: proper chain), up to the
-	// message answered
-	var refs []string
-	for _, m := range thread[:idx+1] {
-		if m.MessageID != "" {
-			refs = append(refs, m.MessageID)
-		}
-	}
-
-	to, cc := im.replyRecipients(latest, replyAll)
-	if len(to) == 0 {
-		return outgoingMail{}, fmt.Errorf("message %d of conversation %s names no address to reply to", latest.UID, convID)
-	}
-	return outgoingMail{
-		To:         to,
-		Cc:         cc,
-		Subject:    subject,
-		InReplyTo:  latest.MessageID,
-		References: strings.Join(trimReferences(refs), " "),
-		Body:       body,
-	}, nil
-}
-
-// replyRecipients picks the addresses a reply to latest goes to: its
-// Reply-To (servers report the sender there when the header is absent), and
-// with all also everyone else on its To and Cc. The account's own address is
-// never a recipient; a reply to a message the account sent itself answers
-// that message's recipients.
-func (im *IMAP) replyRecipients(latest imapMsg, all bool) (to, cc []string) {
-	seen := map[string]bool{strings.ToLower(im.user): true}
-	add := func(list *[]string, addrs ...string) {
-		for _, a := range addrs {
-			key := strings.ToLower(a)
-			if a == "" || seen[key] {
-				continue
-			}
-			seen[key] = true
-			*list = append(*list, a)
-		}
-	}
-
-	targets := latest.ReplyTo
-	if len(targets) == 0 && latest.From != "" {
-		targets = []string{latest.From}
-	}
-	add(&to, targets...)
-	if len(to) == 0 && strings.EqualFold(latest.From, im.user) {
-		add(&to, latest.To...) // a message the account sent itself
-	}
-	if all {
-		add(&cc, latest.To...)
-		add(&cc, latest.CC...)
-	}
-	return to, cc
-}
-
-// prepareForward builds a forward of a message of a conversation — the one
-// with the given UID, the latest when uid is 0 — to one or more addresses
-// (comma-separated, display names allowed).
-func (im *IMAP) prepareForward(c *imapclient.Client, convID, to, comment string, uid uint32) (outgoingMail, error) {
-	list, err := mail.ParseAddressList(to)
-	if err != nil {
-		return outgoingMail{}, fmt.Errorf("invalid recipient %q: %v", to, err)
-	}
-	var addrs []string
-	for _, a := range list {
-		addrs = append(addrs, a.Address)
-	}
-	if len(addrs) == 0 {
-		return outgoingMail{}, fmt.Errorf("no recipient in %q", to)
-	}
-
-	thread, err := im.findConversation(c, convID)
-	if err != nil {
-		return outgoingMail{}, err
-	}
-	idx, err := pickMessage(thread, convID, uid)
-	if err != nil {
-		return outgoingMail{}, err
-	}
-	latest := thread[idx]
-
-	// Fetch the body of the message to include in forward
-	bodies, _ := fetchBodies(c, []uint32{latest.UID})
-	originalBody := bodies[latest.UID]
-
-	subject := latest.Subject
-	if !strings.HasPrefix(strings.ToLower(subject), "fwd:") {
-		subject = "Fwd: " + subject
-	}
-
-	fwdBody := ""
-	if comment != "" {
-		fwdBody = comment + "\n\n"
-	}
-	fwdBody += "---------- Forwarded message ----------\n"
-	fwdBody += fmt.Sprintf("From: %s\nDate: %s\nSubject: %s\nTo: %s\n\n",
-		latest.From, latest.Date.Format(time.RFC1123Z), latest.Subject, strings.Join(latest.To, ", "))
-	fwdBody += originalBody
-
-	// B7: No In-Reply-To on forwards — forwards are not replies
-	return outgoingMail{To: addrs, Subject: subject, Body: fwdBody}, nil
-}
-
-// compose encodes m as an RFC 5322 message from this account and returns it
-// with its Message-ID. Line endings are CRLF (B8), non-ASCII headers RFC 2047
-// encoded (B5), header lines folded, and a non-ASCII body quoted-printable,
-// so the message stays within SMTP's line limit and passes servers without
-// 8BITMIME unchanged.
-func (im *IMAP) compose(m outgoingMail) ([]byte, string) {
-	var b strings.Builder
-
-	b.WriteString(foldHeader("From", im.fromHeader()))
-	b.WriteString(foldHeader("To", formatAddressList(m.To)))
-	if len(m.Cc) > 0 {
-		b.WriteString(foldHeader("Cc", formatAddressList(m.Cc)))
-	}
-	b.WriteString(foldHeader("Subject", encodeHeader(sanitizeHeaderValue(m.Subject))))
-	b.WriteString("Date: " + time.Now().Format(time.RFC1123Z) + "\r\n")
-	b.WriteString("MIME-Version: 1.0\r\n")
-	b.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
-	encoding, body := encodeTextBody(normalizeCRLF(m.Body))
-	b.WriteString("Content-Transfer-Encoding: " + encoding + "\r\n")
-	if m.InReplyTo != "" {
-		b.WriteString(foldHeader("In-Reply-To", sanitizeHeaderValue(m.InReplyTo)))
-	}
-	if m.References != "" {
-		b.WriteString(foldHeader("References", sanitizeHeaderValue(m.References)))
-	}
-	msgID := im.newMessageID()
-	b.WriteString("Message-ID: " + msgID + "\r\n")
-	b.WriteString("\r\n")
-	b.WriteString(body)
-
-	return []byte(b.String()), msgID
-}
-
-// foldHeader renders one header field, folded before words that would take
-// the line past 78 characters (RFC 5322 2.2.3) — also before the first one,
-// so an RFC 2047 encoded-word (up to 75 characters) gets a line of its own.
-// Folding replaces a space by CRLF and that space, so unfolding restores the
-// value exactly; only a single word longer than a line stays unbroken.
-func foldHeader(name, value string) string {
-	var b strings.Builder
-	b.WriteString(name + ":")
-	col := len(name) + 1
-	for _, word := range strings.Split(value, " ") {
-		if word != "" && col+1+len(word) > 78 {
-			b.WriteString("\r\n")
-			col = 0
-		}
-		b.WriteString(" " + word)
-		col += 1 + len(word)
-	}
-	b.WriteString("\r\n")
-	return b.String()
-}
-
-// maxReferences bounds the References chain of a reply: the first message
-// of the conversation and the newest ones, as RFC 5322 3.6.4 allows when a
-// chain grows long. Conversations group up to imapScanMax messages.
-const maxReferences = 20
-
-// trimReferences keeps the root and the newest maxReferences-1 IDs.
-func trimReferences(refs []string) []string {
-	if len(refs) <= maxReferences {
-		return refs
-	}
-	return append([]string{refs[0]}, refs[len(refs)-(maxReferences-1):]...)
-}
-
-// fromHeader is the From value: the account address, with the configured
-// display name quoted or RFC 2047 encoded as needed.
-func (im *IMAP) fromHeader() string {
-	a := mail.Address{Name: sanitizeHeaderValue(im.fromName), Address: sanitizeHeaderValue(im.user)}
-	return a.String()
-}
-
-// newMessageID returns a Message-ID that is unique also for drafts created
-// in the same nanosecond: send_draft finds a draft by it.
-func (im *IMAP) newMessageID() string {
-	var rnd [8]byte
-	_, _ = rand.Read(rnd[:]) // crypto/rand.Read never fails (Go 1.24+)
-	return fmt.Sprintf("<%d.%s.mux@%s>", time.Now().UnixNano(), hex.EncodeToString(rnd[:]), im.domain)
-}
-
-// encodeTextBody picks the transfer encoding of a CRLF text body: 7bit when it
-// is ASCII with lines SMTP accepts (998 octets), quoted-printable otherwise.
-func encodeTextBody(body string) (encoding, encoded string) {
-	plain := true
-	for _, line := range strings.Split(body, "\r\n") {
-		if len(line) > 998 {
-			plain = false
-			break
-		}
-		for i := 0; i < len(line); i++ {
-			if line[i] >= 0x80 || line[i] == 0 {
-				plain = false
-				break
-			}
-		}
-		if !plain {
-			break
-		}
-	}
-	if plain {
-		return "7bit", body
-	}
-	var buf bytes.Buffer
-	w := quotedprintable.NewWriter(&buf)
-	_, _ = w.Write([]byte(body)) // writes to a bytes.Buffer cannot fail
-	_ = w.Close()
-	return "quoted-printable", buf.String()
-}
-
-// appendDraft stores raw in the Drafts folder, flagged \Draft and \Seen.
-func appendDraft(c *imapclient.Client, raw []byte) (string, error) {
-	folder := findSpecialFolder(c, specialUseDrafts, draftsFolderNames...)
-	if folder == "" {
-		return "", fmt.Errorf("Drafts folder not found")
-	}
-	if err := c.Append(folder, []string{imaplib.DraftFlag, imaplib.SeenFlag}, time.Now(), newLiteral(raw)); err != nil {
-		return "", fmt.Errorf("APPEND to %s: %w", folder, err)
-	}
-	return folder, nil
-}
-
 // --- Shared helpers ---
 
-// findConversation fetches envelopes, threads them, and returns the messages for the given conversation ID.
-// findConversation locates a conversation anywhere in the newest imapScanMax inbox
-// messages: it scans page by page (newest first) until the thread appears, then
-// completes the thread with a server-side subject search, so messages of the same
-// conversation older than that page are included too.
-func (im *IMAP) findConversation(c *imapclient.Client, convID string) ([]imapMsg, error) {
+// findConversation locates a conversation anywhere in the newest imapScanMax
+// messages of a mailbox: it scans page by page (newest first) until the thread
+// appears, then completes the thread with a server-side subject search, so
+// messages of the same conversation older than that page are included too.
+// The mailbox is left selected read-only.
+func (im *IMAP) findConversation(c *imapclient.Client, mailbox, convID string) ([]imapMsg, error) {
 	var (
 		thread []imapMsg
 		total  uint32
 	)
 	for offset := uint32(0); ; offset += imapFetchLimit {
-		rawMsgs, mboxTotal, err := fetchEnvelopesWindow(c, "INBOX", offset, imapFetchLimit)
+		rawMsgs, mboxTotal, err := fetchEnvelopesWindow(c, mailbox, offset, imapFetchLimit)
 		if err != nil {
 			return nil, err
 		}
@@ -1465,7 +1268,11 @@ func (im *IMAP) findConversation(c *imapclient.Client, convID string) ([]imapMsg
 		if scanned > imapScanMax {
 			scanned = imapScanMax
 		}
-		return nil, fmt.Errorf("conversation %s not found in the newest %d inbox messages", convID, scanned)
+		hint := ""
+		if mailbox == inboxName {
+			hint = " — a conversation in another folder needs that folder named"
+		}
+		return nil, fmt.Errorf("conversation %s not found in the newest %d messages of %s%s", convID, scanned, mailbox, hint)
 	}
 
 	// SEARCH SUBJECT is a case-insensitive substring match, so the normalized subject
@@ -1474,7 +1281,11 @@ func (im *IMAP) findConversation(c *imapclient.Client, convID string) ([]imapMsg
 	if core := normalizeSubject(thread[0].Subject); core != "" {
 		criteria := imaplib.NewSearchCriteria()
 		criteria.Header.Add("Subject", core)
-		if uids, err := c.UidSearch(criteria); err == nil && len(uids) > len(thread) {
+		uids, err := awaited(c, func() ([]uint32, error) { return c.UidSearch(criteria) })
+		if errors.Is(err, errConnectionGone) {
+			return nil, fmt.Errorf("completing conversation %s: %w", convID, err)
+		}
+		if err == nil && len(uids) > len(thread) {
 			if len(uids) > imapScanMax {
 				uids = uids[len(uids)-imapScanMax:]
 			}
@@ -1486,174 +1297,6 @@ func (im *IMAP) findConversation(c *imapclient.Client, convID string) ([]imapMsg
 		}
 	}
 	return thread, nil
-}
-
-// uidSeqSet creates a UID sequence set from a message slice.
-func uidSeqSet(msgs []imapMsg) *imaplib.SeqSet {
-	seqSet := new(imaplib.SeqSet)
-	for _, m := range msgs {
-		seqSet.AddNum(m.UID)
-	}
-	return seqSet
-}
-
-// findFolder checks if any of the given folder names exist on the server.
-func findFolder(c *imapclient.Client, names ...string) string {
-	for _, name := range names {
-		mailboxes := make(chan *imaplib.MailboxInfo, 1)
-		done := make(chan error, 1)
-		go func() {
-			done <- c.List("", name, mailboxes)
-		}()
-		var found string
-		for mbox := range mailboxes {
-			found = mbox.Name
-		}
-		if err := <-done; err != nil {
-			log.Printf("[imap] LIST %q failed: %v", name, err)
-			continue
-		}
-		if found != "" {
-			return found
-		}
-	}
-	return ""
-}
-
-// Special-use mailbox attributes (RFC 6154) and the names tried when a server
-// marks none of its mailboxes.
-const (
-	specialUseDrafts = `\Drafts`
-	specialUseSent   = `\Sent`
-)
-
-var (
-	draftsFolderNames = []string{"Drafts", "INBOX.Drafts", "Draft", "Entwürfe"}
-	sentFolderNames   = []string{"Sent", "INBOX.Sent", "Sent Items", "Sent Messages", "Gesendet", "Gesendete Objekte", "Gesendete Elemente"}
-)
-
-// findSpecialFolder returns the mailbox the server marks with the special-use
-// attribute attr, else the first existing one of the fallback names.
-func findSpecialFolder(c *imapclient.Client, attr string, fallback ...string) string {
-	mailboxes := make(chan *imaplib.MailboxInfo, 50)
-	done := make(chan error, 1)
-	go func() {
-		done <- c.List("", "*", mailboxes)
-	}()
-	var found string
-	for mbox := range mailboxes {
-		if found == "" && hasFlag(mbox.Attributes, attr) {
-			found = mbox.Name
-		}
-	}
-	if err := <-done; err != nil {
-		log.Printf("[imap] LIST for %s failed: %v", attr, err)
-		found = ""
-	}
-	if found != "" {
-		return found
-	}
-	return findFolder(c, fallback...)
-}
-
-// removeUIDs flags the given messages of the selected mailbox \Deleted and
-// expunges exactly those where the server supports UID EXPUNGE (UIDPLUS).
-// Without it EXPUNGE removes every message flagged \Deleted in the mailbox —
-// the only means RFC 3501 has, and what every client without UIDPLUS does.
-func removeUIDs(c *imapclient.Client, seqSet *imaplib.SeqSet) error {
-	if err := flagDeleted(c, seqSet); err != nil {
-		return err
-	}
-	return expungeUIDs(c, seqSet)
-}
-
-// flagDeleted flags the given messages of the selected mailbox \Deleted.
-func flagDeleted(c *imapclient.Client, seqSet *imaplib.SeqSet) error {
-	item := imaplib.FormatFlagsOp(imaplib.AddFlags, true)
-	if err := c.UidStore(seqSet, item, []interface{}{imaplib.DeletedFlag}, nil); err != nil {
-		return fmt.Errorf("STORE \\Deleted: %w", err)
-	}
-	return nil
-}
-
-// expungeUIDs removes the given \Deleted messages of the selected mailbox:
-// exactly those with UID EXPUNGE (UIDPLUS), otherwise with EXPUNGE.
-func expungeUIDs(c *imapclient.Client, seqSet *imaplib.SeqSet) error {
-	if ok, err := c.Support("UIDPLUS"); err == nil && ok {
-		status, err := c.Execute(&commands.Uid{Cmd: uidExpunge{seqSet}}, nil)
-		if err == nil {
-			err = status.Err()
-		}
-		if err != nil {
-			return fmt.Errorf("UID EXPUNGE: %w", err)
-		}
-		return nil
-	}
-	if err := c.Expunge(nil); err != nil {
-		return fmt.Errorf("EXPUNGE: %w", err)
-	}
-	return nil
-}
-
-// uidExpunge is the EXPUNGE of UID EXPUNGE (RFC 4315), wrapped in a UID
-// command: go-imap v1 has no command for it.
-type uidExpunge struct{ seqSet *imaplib.SeqSet }
-
-func (cmd uidExpunge) Command() *imaplib.Command {
-	return &imaplib.Command{Name: "EXPUNGE", Arguments: []interface{}{cmd.seqSet}}
-}
-
-// formatAddressList wraps bare email addresses in angle brackets.
-// Sanitizes each address against CRLF header injection.
-func formatAddressList(addrs []string) string {
-	formatted := make([]string, len(addrs))
-	for i, a := range addrs {
-		a = sanitizeHeaderValue(a)
-		if !strings.Contains(a, "<") {
-			formatted[i] = "<" + a + ">"
-		} else {
-			formatted[i] = a
-		}
-	}
-	return strings.Join(formatted, ", ")
-}
-
-// sanitizeHeaderValue strips CR and LF characters to prevent CRLF header injection.
-func sanitizeHeaderValue(s string) string {
-	return strings.NewReplacer("\r", "", "\n", "").Replace(s)
-}
-
-// encodeHeader encodes a header value with RFC 2047 if it contains non-ASCII characters (B5).
-func encodeHeader(s string) string {
-	for _, r := range s {
-		if r > 127 {
-			return mime.QEncoding.Encode("utf-8", s)
-		}
-	}
-	return s
-}
-
-// normalizeCRLF replaces lone LF with CRLF for RFC 5322 compliance (B8).
-func normalizeCRLF(s string) string {
-	// First normalize any existing CRLF to LF, then convert all LF to CRLF
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	s = strings.ReplaceAll(s, "\n", "\r\n")
-	return s
-}
-
-// imapLiteral wraps a message to implement imap.Literal.
-type imapLiteral struct {
-	*bytes.Reader
-	size int
-}
-
-func newLiteral(raw []byte) *imapLiteral {
-	return &imapLiteral{bytes.NewReader(raw), len(raw)}
-}
-
-func (l *imapLiteral) Len() int {
-	return l.size
 }
 
 func imapJSONResult(v any) (*mcp.CallToolResult, error) {

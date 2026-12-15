@@ -5,14 +5,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -21,7 +18,6 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/blob"
-	"github.com/smnhffmnn/mux/internal/config"
 )
 
 // Attachments on drafts (MUX-58). The three draft tools take an attachments
@@ -63,16 +59,6 @@ const (
 	graphFileAttachmentType = "#microsoft.graph.fileAttachment"
 )
 
-// graphAttachmentFile is one validated entry of the attachments argument.
-type graphAttachmentFile struct {
-	path        string
-	name        string
-	contentType string
-	size        int64
-	blob        *blob.Info // set for a blob:<id> entry; deleted once the attachment is on the draft
-	given       string     // the entry as the agent wrote it, for the result
-}
-
 // graphAttachmentResult is one attachment the call put on the draft.
 type graphAttachmentResult struct {
 	ID          string `json:"id"`
@@ -93,233 +79,25 @@ type graphAttachmentError struct {
 // graphAttachmentsDescription documents the argument on all three draft tools.
 const graphAttachmentsDescription = "Files to attach, one attachment each: blob:<id> of a blob uploaded to mux (POST /blob, named with X-Blob-Name or ?name=), or an absolute path where you and mux share a disk (supports ~). An entry may be an object {\"file\": \"blob:<id>\", \"name\": \"report.xlsx\"} to attach the file under another name (a blob uploaded without a name needs this). Names are unique within the call (case-insensitive); each blob or path may appear once. Under 3 MB a file goes in one request, up to 150 MB through an upload session; Exchange's message size limit (35 MB by default) applies when the draft is sent. The result lists what was attached (id, name, size); a file that fails is named in attachment_errors and the result is an error, the draft stays with the rest — do not send it as is. A blob is deleted once its attachment is on the draft; the blob of a failed file is kept."
 
-// graphAttachmentsOption is the schema of the attachments argument: strings,
-// or objects with file and an optional name.
-func graphAttachmentsOption() mcp.ToolOption {
-	return mcp.WithArray("attachments",
-		mcp.Description(graphAttachmentsDescription),
-		mcp.Items(map[string]any{
-			"anyOf": []any{
-				map[string]any{"type": "string", "description": "blob:<id> or an absolute path"},
-				map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"file": map[string]any{"type": "string", "description": "blob:<id> or an absolute path"},
-						"name": map[string]any{"type": "string", "description": "the attachment's file name (default: the blob's name, or the path's file name)"},
-					},
-					"required":             []string{"file"},
-					"additionalProperties": false,
-				},
-			},
-		}),
-	)
-}
-
 // parseGraphAttachments reads and validates the attachments argument, all of
-// it, before anything is sent: every file exists, is regular, readable, has a
-// name, is not empty and not over the session's cap; names are unique within
-// the call. nil without the argument.
-func parseGraphAttachments(req mcp.CallToolRequest) ([]graphAttachmentFile, error) {
-	raw, ok := req.GetArguments()["attachments"]
-	if !ok || raw == nil {
-		return nil, nil
-	}
-	entries, err := graphAttachmentEntries(raw)
-	if err != nil {
-		return nil, err
-	}
-	files := make([]graphAttachmentFile, 0, len(entries))
-	seenName := map[string]bool{}
-	seenFile := map[string]bool{}
-	for _, e := range entries {
-		f, err := openGraphAttachment(e.file, e.name)
-		if err != nil {
-			return nil, err
+// it, before anything is sent (parseInputAttachments), with the sizes Graph
+// takes: not empty and not over the session's cap. nil without the argument.
+func parseGraphAttachments(req mcp.CallToolRequest) ([]inputAttachment, error) {
+	return parseInputAttachments(req, func(f inputAttachment) error {
+		if f.size == 0 {
+			return fmt.Errorf("attachments: %s is empty — Graph does not take an attachment without bytes", f.name)
 		}
-		if seenName[strings.ToLower(f.name)] {
-			return nil, fmt.Errorf("attachments: two files are named %q — give one of them another name", f.name)
+		if f.size > graphAttachmentMax {
+			return fmt.Errorf("attachments: %s is %s, more than the %s an attachment can carry", f.name, blob.FormatSize(f.size), blob.FormatSize(graphAttachmentMax))
 		}
-		seenName[strings.ToLower(f.name)] = true
-		// The same blob under two names would pass the name check and then
-		// fail on the second entry: the first attachment consumes (deletes)
-		// the blob. The same path twice is the same file twice.
-		if seenFile[f.path] {
-			return nil, fmt.Errorf("attachments: %s is listed twice — one entry per file", f.given)
-		}
-		seenFile[f.path] = true
-		files = append(files, f)
-	}
-	return files, nil
-}
-
-// graphAttachmentEntry is one entry of the argument before validation.
-type graphAttachmentEntry struct {
-	file string
-	name string
-}
-
-// graphAttachmentEntries accepts the array of strings and objects the schema
-// describes, and — as every list argument of mux does — the same list as a
-// JSON string, or a single entry on its own.
-func graphAttachmentEntries(raw any) ([]graphAttachmentEntry, error) {
-	switch v := raw.(type) {
-	case string:
-		s := strings.TrimSpace(v)
-		if s == "" {
-			return nil, nil
-		}
-		if strings.HasPrefix(s, "[") || strings.HasPrefix(s, "{") {
-			var parsed any
-			if err := json.Unmarshal([]byte(s), &parsed); err != nil {
-				return nil, fmt.Errorf("attachments: not a JSON list: %w", err)
-			}
-			return graphAttachmentEntries(parsed)
-		}
-		return []graphAttachmentEntry{{file: s}}, nil
-	case []string:
-		out := make([]graphAttachmentEntry, 0, len(v))
-		for _, s := range v {
-			if s = strings.TrimSpace(s); s != "" {
-				out = append(out, graphAttachmentEntry{file: s})
-			}
-		}
-		return out, nil
-	case map[string]any:
-		e, err := graphAttachmentObject(v, 0)
-		if err != nil {
-			return nil, err
-		}
-		return []graphAttachmentEntry{e}, nil
-	case []any:
-		out := make([]graphAttachmentEntry, 0, len(v))
-		for i, item := range v {
-			switch it := item.(type) {
-			case string:
-				if s := strings.TrimSpace(it); s != "" {
-					out = append(out, graphAttachmentEntry{file: s})
-				}
-			case map[string]any:
-				e, err := graphAttachmentObject(it, i)
-				if err != nil {
-					return nil, err
-				}
-				out = append(out, e)
-			default:
-				return nil, fmt.Errorf("attachments[%d] must be a string (blob:<id> or path) or an object {file, name}, got %T", i, item)
-			}
-		}
-		return out, nil
-	default:
-		return nil, fmt.Errorf("attachments must be a list of blob:<id> references or paths, got %T", raw)
-	}
-}
-
-func graphAttachmentObject(obj map[string]any, i int) (graphAttachmentEntry, error) {
-	var e graphAttachmentEntry
-	for k, v := range obj {
-		switch k {
-		case "file", "name":
-			s, ok := v.(string)
-			if !ok {
-				return e, fmt.Errorf("attachments[%d].%s must be a string, got %T", i, k, v)
-			}
-			if k == "file" {
-				e.file = strings.TrimSpace(s)
-			} else {
-				e.name = strings.TrimSpace(s)
-			}
-		default:
-			return e, fmt.Errorf("attachments[%d]: unknown key %q — an entry is {\"file\": …, \"name\": …}", i, k)
-		}
-	}
-	if e.file == "" {
-		return e, fmt.Errorf("attachments[%d]: file is required (blob:<id> or an absolute path)", i)
-	}
-	return e, nil
-}
-
-// openGraphAttachment validates one entry the way the other upload paths do
-// (YouTrack attach, multipart uploads): blob or absolute path, existing,
-// regular, readable — and sizes it for the two ways into Graph.
-func openGraphAttachment(given, nameOverride string) (graphAttachmentFile, error) {
-	var f graphAttachmentFile
-	clean, blobInfo, err := blobInputFile(given, "attachments")
-	if err != nil {
-		return f, err
-	}
-	if blobInfo == nil {
-		clean = filepath.Clean(config.ExpandHome(given))
-		if !filepath.IsAbs(clean) {
-			return f, fmt.Errorf("attachments: %q must be blob:<id> or an absolute path", given)
-		}
-	}
-	fi, err := os.Stat(clean)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return f, fmt.Errorf("attachments: %s not found (resolved on the machine running mux)", clean)
-		}
-		return f, fmt.Errorf("attachments: %s is not usable: %w", clean, err)
-	}
-	if !fi.Mode().IsRegular() {
-		return f, fmt.Errorf("attachments: %s is not a regular file", clean)
-	}
-	name := nameOverride
-	if name == "" {
-		if blobInfo != nil {
-			name = blobInfo.Name
-			if name == "" {
-				return f, fmt.Errorf("attachments: blob %s has no name — upload it with a name (X-Blob-Name or ?name=), or give one in the entry: {\"file\": \"blob:%s\", \"name\": \"…\"}", blobInfo.ID, blobInfo.ID)
-			}
-		} else {
-			name = filepath.Base(clean)
-		}
-	}
-	if err := validGraphAttachmentName(name); err != nil {
-		return f, fmt.Errorf("attachments: %w", err)
-	}
-	if fi.Size() == 0 {
-		return f, fmt.Errorf("attachments: %s is empty — Graph does not take an attachment without bytes", name)
-	}
-	if fi.Size() > graphAttachmentMax {
-		return f, fmt.Errorf("attachments: %s is %s, more than the %s an attachment can carry", name, blob.FormatSize(fi.Size()), blob.FormatSize(graphAttachmentMax))
-	}
-	fh, err := os.Open(clean)
-	if err != nil {
-		return f, fmt.Errorf("attachments: %s is not readable: %w", clean, err)
-	}
-	ct := detectFileContentType(name, fh)
-	fh.Close()
-	if blobInfo != nil && blobInfo.ContentType != "" && blobInfo.ContentType != "application/octet-stream" {
-		ct = blobInfo.ContentType
-	}
-	display := given
-	if blobInfo != nil {
-		display = blobDisplay(blobInfo)
-	}
-	return graphAttachmentFile{path: clean, name: name, contentType: ct, size: fi.Size(), blob: blobInfo, given: display}, nil
-}
-
-// validGraphAttachmentName keeps the attachment's file name a file name: no
-// path separators, no control characters, not empty.
-func validGraphAttachmentName(name string) error {
-	if name == "" {
-		return errors.New("an attachment's name must not be empty")
-	}
-	if strings.ContainsAny(name, `/\`) {
-		return fmt.Errorf("attachment name %q must not contain / or \\", name)
-	}
-	for _, r := range name {
-		if r < 0x20 || r == 0x7f {
-			return fmt.Errorf("attachment name %q contains a control character", name)
-		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // attachToDraft puts every file on the draft, one attachment each, and
 // reports what went on and what did not. It does not stop at the first
 // failure: the other files are the agent's intent too.
-func (mg *MicrosoftGraph) attachToDraft(ctx context.Context, draftID string, files []graphAttachmentFile) (attached []graphAttachmentResult, failed []graphAttachmentError) {
+func (mg *MicrosoftGraph) attachToDraft(ctx context.Context, draftID string, files []inputAttachment) (attached []graphAttachmentResult, failed []graphAttachmentError) {
 	attached = make([]graphAttachmentResult, 0, len(files))
 	for _, f := range files {
 		var (
@@ -345,7 +123,7 @@ func (mg *MicrosoftGraph) attachToDraft(ctx context.Context, draftID string, fil
 // result; with files, the result carries the attachments — and is an error
 // when any file failed, so an agent reading only the status does not send a
 // draft that is missing a file.
-func (mg *MicrosoftGraph) draftResult(ctx context.Context, out map[string]any, draftID string, files []graphAttachmentFile) (*mcp.CallToolResult, error) {
+func (mg *MicrosoftGraph) draftResult(ctx context.Context, out map[string]any, draftID string, files []inputAttachment) (*mcp.CallToolResult, error) {
 	if len(files) == 0 {
 		return jsonResult(out)
 	}
@@ -362,7 +140,7 @@ func (mg *MicrosoftGraph) draftResult(ctx context.Context, out map[string]any, d
 
 // attachInline adds a file of under 3 MB as one fileAttachment with the bytes
 // in the request.
-func (mg *MicrosoftGraph) attachInline(ctx context.Context, draftID string, f graphAttachmentFile) (string, error) {
+func (mg *MicrosoftGraph) attachInline(ctx context.Context, draftID string, f inputAttachment) (string, error) {
 	content, err := os.ReadFile(f.path)
 	if err != nil {
 		return "", fmt.Errorf("read %s: %w", f.name, err)
@@ -410,7 +188,7 @@ type graphUploadSession struct {
 // the bytes go there in order, a range per PUT; the PUT that completes the
 // file answers 201 with the attachment's location. note is set when the
 // attachment is on the draft but its id could not be read back.
-func (mg *MicrosoftGraph) attachViaSession(ctx context.Context, draftID string, f graphAttachmentFile) (id, note string, err error) {
+func (mg *MicrosoftGraph) attachViaSession(ctx context.Context, draftID string, f inputAttachment) (id, note string, err error) {
 	payload := map[string]any{
 		"AttachmentItem": map[string]any{
 			"attachmentType": "file",
@@ -460,7 +238,7 @@ var reGraphAttachmentLocation = regexp.MustCompile(`(?i)/attachments\('([^']+)'\
 
 // uploadRanges sends the file to the session's URL in ranges and returns the
 // attachment id from the final Location, "" when Graph sent none.
-func (mg *MicrosoftGraph) uploadRanges(ctx context.Context, uploadURL string, f graphAttachmentFile) (string, error) {
+func (mg *MicrosoftGraph) uploadRanges(ctx context.Context, uploadURL string, f inputAttachment) (string, error) {
 	fh, err := os.Open(f.path)
 	if err != nil {
 		return "", fmt.Errorf("read %s: %w", f.name, err)
