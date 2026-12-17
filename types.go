@@ -185,6 +185,10 @@ type SaveConnectionRequest struct {
 	BasicSuffix  string `json:"basicSuffix,omitempty"`
 	Headers      string `json:"headers,omitempty"` // newline-separated "Name: Value" lines
 
+	// http connection type. The checkbox is always sent by the form, so false
+	// switches certificate verification back on.
+	InsecureSkipVerify bool `json:"insecureSkipVerify,omitempty"`
+
 	// youtrack-rest write guards, newline-separated "Project:Field" entries.
 	ProtectedFields string `json:"protectedFields,omitempty"`
 	SetOnceFields   string `json:"setOnceFields,omitempty"`

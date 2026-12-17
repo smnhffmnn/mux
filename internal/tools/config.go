@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 
@@ -111,7 +112,13 @@ func (ct *ConfigTools) connectionAddTool() ToolDef {
 				mcp.Description("Custom header name for the API token, sent verbatim (http and proxy types), e.g. 'x-goog-api-key'. Default: sends as 'Authorization: Bearer {token}'."),
 			),
 			mcp.WithString("token_scheme",
-				mcp.Description("Auth scheme for the token (http and proxy types): 'bearer' (default) or 'basic'. With 'basic', mux sends 'Authorization: Basic base64({token}:{basic_suffix})' — the token is the Basic username, so a user can supply just their raw token (e.g. a Graylog access token)."),
+				mcp.Description("Auth scheme for the token (http and proxy types): 'bearer' (default), 'basic' or, for http only, 'google-service-account'. With 'basic', mux sends 'Authorization: Basic base64({token}:{basic_suffix})' — the token is the Basic username, so a user can supply just their raw token (e.g. a Graylog access token). With 'google-service-account' the secret {name}-token is the JSON key file of a Google service account; mux signs in with it for the scopes given and sends the resulting access token — for Search Console, Google Ads and other Google APIs."),
+			),
+			mcp.WithString("scopes",
+				mcp.Description("OAuth scopes, separated by spaces (http with token_scheme=google-service-account, where they are required, e.g. 'https://www.googleapis.com/auth/webmasters.readonly'; also microsoft-graph and OAuth proxy types)."),
+			),
+			mcp.WithBoolean("insecure_skip_verify",
+				mcp.Description("http only: accept any TLS certificate. For an internal host whose certificate this machine cannot verify; whoever can answer in its place then receives the token. Default false."),
 			),
 			mcp.WithString("basic_suffix",
 				mcp.Description("Fixed password component used when token_scheme=basic (the token is the Basic username). E.g. Graylog uses 'token', GitHub 'x-oauth-basic', Stripe an empty value."),
@@ -250,7 +257,7 @@ func (ct *ConfigTools) tunnelDeleteTool() ToolDef {
 func (ct *ConfigTools) secretSetTool() ToolDef {
 	return ToolDef{
 		Tool: mcp.NewTool("secret_set",
-			mcp.WithDescription("Store a secret securely (OS keychain with file fallback). Write-only — the value can never be read back. Use '{connection-name}-token' for API keys, '{connection-name}-password' for database passwords, '{connection-name}-private-key' (and '-private-key-passphrase') for ssh connections, 'tunnel-{name}-private-key' (and '-private-key-passphrase') for tunnels."),
+			mcp.WithDescription("Store a secret securely (OS keychain with file fallback). Write-only — the value can never be read back. A token its connection cannot use is refused and not stored. Use '{connection-name}-token' for API keys, '{connection-name}-password' for database passwords, '{connection-name}-private-key' (and '-private-key-passphrase') for ssh connections, 'tunnel-{name}-private-key' (and '-private-key-passphrase') for tunnels."),
 			mcp.WithString("key", mcp.Required(),
 				mcp.Description("Keychain key, e.g. 'my-firecrawl-token', 'production-password', 'web01-private-key', 'provisioning-token'."),
 			),
@@ -341,6 +348,15 @@ func (ct *ConfigTools) handleConnectionList(_ context.Context, _ mcp.CallToolReq
 		}
 		if c.Instructions != "" {
 			entry["instructions"] = c.Instructions
+		}
+		if c.TokenScheme != "" {
+			entry["token_scheme"] = c.TokenScheme
+		}
+		if c.Scopes != "" {
+			entry["scopes"] = c.Scopes
+		}
+		if c.InsecureSkipVerify {
+			entry["insecure_skip_verify"] = true
 		}
 		if len(c.ProtectedFields) > 0 {
 			entry["protected_fields"] = c.ProtectedFields
@@ -530,17 +546,23 @@ func (ct *ConfigTools) handleConnectionAdd(_ context.Context, req mcp.CallToolRe
 		}
 		conn.TokenHeader = v
 	}
-	if v := req.GetString("token_scheme", ""); v != "" {
-		if v != "bearer" && v != "basic" {
-			return mcp.NewToolResultError(fmt.Sprintf("invalid token_scheme %q: must be 'bearer' or 'basic'", v)), nil
+	if v := strings.ToLower(strings.TrimSpace(req.GetString("token_scheme", ""))); v != "" {
+		if !config.ReadsTokenScheme(typ) {
+			return mcp.NewToolResultError(fmt.Sprintf("token_scheme applies to type %q and the proxy types only, not %q", config.TypeHTTP, typ)), nil
 		}
-		if v == "basic" && conn.TokenHeader != "" {
+		if v == config.TokenSchemeBasic && conn.TokenHeader != "" {
 			return mcp.NewToolResultError("token_scheme=basic ignores token_header (Basic always uses the Authorization header) — set only one"), nil
 		}
 		conn.TokenScheme = v
 	}
 	if v := req.GetString("basic_suffix", ""); v != "" {
 		conn.BasicSuffix = v
+	}
+	if v := strings.TrimSpace(req.GetString("scopes", "")); v != "" {
+		if !config.ReadsScopes(typ) {
+			return mcp.NewToolResultError(fmt.Sprintf("scopes applies to types %q, %q and the proxy types only, not %q", config.TypeHTTP, config.TypeMicrosoftGraph, typ)), nil
+		}
+		conn.Scopes = v
 	}
 	if v := req.GetString("headers", ""); v != "" {
 		headers, err := config.ParseHeaderLines(v)
@@ -688,11 +710,24 @@ func (ct *ConfigTools) handleConnectionAdd(_ context.Context, req mcp.CallToolRe
 	if err := config.ValidateHetznerCloud(conn); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	// http-only fields, same rule again.
+	for _, key := range config.HTTPOnlyFields {
+		if _, ok := args[key]; ok && typ != config.TypeHTTP {
+			return mcp.NewToolResultError(fmt.Sprintf("%s applies to type %q only, not %q", key, config.TypeHTTP, typ)), nil
+		}
+	}
+	if _, ok := args["insecure_skip_verify"]; ok {
+		conn.InsecureSkipVerify = req.GetBool("insecure_skip_verify", false)
+	}
 
 	config.ApplyConnectionDefaults(&conn)
 	// A key stored before the connection was added (secret_set first,
 	// connection_add second) must be found now, not at the next restart.
 	config.LoadConnectionSecrets(&conn)
+	// With the secret loaded: the check looks at the token as well.
+	if err := config.ValidateTokenAuth(conn); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 	ct.cfg.Connections = append(ct.cfg.Connections, conn)
 
 	if err := ct.cfg.Save(); err != nil {
@@ -706,6 +741,9 @@ func (ct *ConfigTools) handleConnectionAdd(_ context.Context, req mcp.CallToolRe
 	msg := fmt.Sprintf("connection %q (%s) created", name, typ)
 	if typ == config.TypeSupabase && conn.Token == "" {
 		msg += fmt.Sprintf(". Next: store the access token with secret_set %q; the connection registers once the token is there.", name+"-token")
+	}
+	if conn.TokenScheme == config.TokenSchemeGoogleServiceAccount && conn.Token == "" {
+		msg += fmt.Sprintf(". Next: the owner stores the contents of the service account's JSON key file as the secret %q; the connection registers once the key is there.", name+"-token")
 	}
 	if typ == config.TypeHetznerCloud && conn.Token == "" {
 		msg += fmt.Sprintf(". Next: store the project's API token with secret_set %q; the connection registers once the token is there.", name+"-token")
@@ -906,6 +944,10 @@ func (ct *ConfigTools) handleSecretSet(_ context.Context, req mcp.CallToolReques
 		return mcp.NewToolResultError("invalid key: must match '{name}-password', '{name}-token', '{name}-private-key', '{name}-private-key-passphrase', '{name}-api-context' (bunq, written by mux), 'provisioning-token', 'tunnel-{name}-private-key', 'tunnel-{name}-private-key-passphrase', or 'tunnel-{name}-preshared-key'"), nil
 	}
 
+	if err := ct.checkToken(key, value); err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("secret %q not stored: %v", key, err)), nil
+	}
+
 	if err := config.SaveSecret(key, value); err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to save secret: %v", err)), nil
 	}
@@ -914,6 +956,32 @@ func (ct *ConfigTools) handleSecretSet(_ context.Context, req mcp.CallToolReques
 	ct.updateInMemorySecret(key, value)
 
 	return mcp.NewToolResultText(fmt.Sprintf("secret %q stored", key)), nil
+}
+
+// checkToken refuses a {name}-token its connection must not or cannot use,
+// before it is stored: a private key that would be sent to the server (a
+// mounted proxy takes a new token at once, see updateInMemorySecret), and a
+// service account key mux cannot read. A token whose connection does not exist
+// yet is checked when that is added.
+func (ct *ConfigTools) checkToken(key, value string) error {
+	name, ok := strings.CutSuffix(key, "-token")
+	if !ok || strings.HasPrefix(key, "provisioning-") {
+		return nil
+	}
+	c := ct.cfg.FindAnyConnection(name)
+	if c == nil {
+		return nil
+	}
+	next := *c
+	next.Token = value
+	if err := config.ValidateTokenAuth(next); err != nil {
+		return err
+	}
+	if next.Type == config.TypeGoogleTagManager || next.TokenScheme == config.TokenSchemeGoogleServiceAccount {
+		_, err := newGoogleTokenSource(name, value, next.Scopes, &http.Client{})
+		return err
+	}
+	return nil
 }
 
 func (ct *ConfigTools) updateInMemorySecret(key, value string) {

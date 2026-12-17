@@ -7,15 +7,19 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zalando/go-keyring"
+
 	"github.com/smnhffmnn/mux/internal/config"
 )
 
 // isolateConfigDir points the config and secret files at a temporary home, so
 // connection_add's Save never touches the real config. Windows reads the home
 // from USERPROFILE and ignores XDG; the guard skips wherever the override
-// still does not hold rather than write into a developer's config.
+// still does not hold rather than write into a developer's config. The OS
+// keychain, which secrets go to first, becomes an in-memory mock.
 func isolateConfigDir(t *testing.T) {
 	t.Helper()
+	keyring.MockInit()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)

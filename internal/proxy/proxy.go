@@ -112,16 +112,6 @@ type Mount struct {
 	TokenStore *config.KeychainTokenStore // used to persist tokens to keychain
 }
 
-// RegisterMounts connects to each upstream MCP server, discovers its tools,
-// and re-exports them on the gateway server with a namespace prefix.
-func RegisterMounts(ctx context.Context, s *server.MCPServer, mounts []Mount) {
-	for _, m := range mounts {
-		if err := RegisterMount(ctx, s, m); err != nil {
-			log.Printf("[proxy] skipping %s: %v", m.Name, err)
-		}
-	}
-}
-
 // connect builds the client for a mount (OAuth or token/header transport),
 // starts it and completes the MCP initialize handshake. Shared by
 // RegisterMount and Probe so both always construct the identical transport —
@@ -204,8 +194,10 @@ func Probe(ctx context.Context, m Mount) (ProbeResult, error) {
 	return res, nil
 }
 
-// RegisterMount connects to a single upstream MCP server and registers its tools.
-func RegisterMount(ctx context.Context, s *server.MCPServer, m Mount) error {
+// RegisterMount connects to an upstream MCP server, discovers its tools and
+// re-exports them on the gateway server with a namespace prefix. It returns
+// the names they are registered under, for whoever has to remove them again.
+func RegisterMount(ctx context.Context, s *server.MCPServer, m Mount) ([]string, error) {
 	// Register the provider so secret_set can rotate the token of the live
 	// mount. Only real mounts belong in the registry — a Probe must not
 	// displace the provider of a running mount.
@@ -215,16 +207,16 @@ func RegisterMount(ctx context.Context, s *server.MCPServer, m Mount) error {
 
 	c, _, err := connect(ctx, m)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	toolsResult, err := c.ListTools(ctx, mcp.ListToolsRequest{})
 	if err != nil {
 		_ = c.Close()
-		return fmt.Errorf("list tools from %s: %w", m.Name, err)
+		return nil, fmt.Errorf("list tools from %s: %w", m.Name, err)
 	}
 
-	count := 0
+	var names []string
 	for _, tool := range toolsResult.Tools {
 		originalName := tool.Name
 		// Mount names are human-readable display names — sanitize so the
@@ -252,11 +244,11 @@ func RegisterMount(ctx context.Context, s *server.MCPServer, m Mount) error {
 			}
 			return result, err
 		})
-		count++
+		names = append(names, prefixedName)
 	}
 
-	log.Printf("[proxy] mounted %s: %d tools from %s", m.Name, count, m.URL)
-	return nil
+	log.Printf("[proxy] mounted %s: %d tools from %s", m.Name, len(names), m.URL)
+	return names, nil
 }
 
 // mergeHeaders returns a header func that overlays static extra headers onto the

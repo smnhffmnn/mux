@@ -7,7 +7,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -159,8 +158,10 @@ func registerConnections(s *server.MCPServer, cfg *config.Config, tm *tunnelMana
 // the given tunnel dialer. A proxy to an MCP server that is only routable inside
 // a tunnel (an internal host) needs this — without it the upstream connection
 // uses the default network namespace and never reaches the host. TLS
-// verification is skipped, matching the http connection type, because tunneled
-// endpoints are internal and often present certificates for private names.
+// verification is skipped, because tunneled endpoints are internal and often
+// present certificates for private names; the tunnel authenticates the way
+// there. (The http type verifies through a tunnel too, unless the connection
+// sets insecure_skip_verify.)
 func proxyTunnelClient(dialer tools.Dialer) *http.Client {
 	tr := &http.Transport{
 		ResponseHeaderTimeout: 30 * time.Second,
@@ -217,12 +218,16 @@ func oauthAuthorizedReload(cfg *config.Config, r tools.ToolReloader) func(string
 
 // newProxyTokenMount builds a non-OAuth proxy mount for a connection, honouring
 // a custom token header and extra static headers, and routing through the
-// connection's tunnel when one is set. It is fail-closed on tunnels: if the
-// connection references a tunnel that is not available, ok is false and no mount
-// should be attempted (a direct connection would bypass the tunnel). token is
-// passed explicitly because callers resolve it from different places (in-memory
-// config vs. the vault).
-func newProxyTokenMount(conn config.Connection, token string, tm *tunnelManager) (proxy.Mount, bool) {
+// connection's tunnel when one is set. It is fail-closed: on an error no mount
+// should be attempted — a connection whose tunnel is down would bypass it, and
+// a token whose scheme mux does not know would go out in the wrong form. token
+// is passed explicitly because callers resolve it from different places
+// (in-memory config vs. the vault).
+func newProxyTokenMount(conn config.Connection, token string, tm *tunnelManager) (proxy.Mount, error) {
+	conn.Token = token
+	if err := config.ValidateTokenAuth(conn); err != nil {
+		return proxy.Mount{}, err
+	}
 	m := proxy.Mount{
 		Name:    conn.Name,
 		URL:     conn.URL,
@@ -231,22 +236,22 @@ func newProxyTokenMount(conn config.Connection, token string, tm *tunnelManager)
 	if conn.Tunnel != "" {
 		dialer := tm.Get(conn.Tunnel)
 		if dialer == nil {
-			return proxy.Mount{}, false
+			return proxy.Mount{}, fmt.Errorf("tunnel %q not available", conn.Tunnel)
 		}
 		m.HTTPClient = proxyTunnelClient(dialer)
 	}
 	if token != "" {
-		if conn.TokenScheme == "basic" {
+		if conn.TokenScheme == config.TokenSchemeBasic {
 			m.Token = proxy.NewTokenProviderBasic(token, conn.BasicSuffix)
 		} else {
 			m.Token = proxy.NewTokenProviderWithHeader(token, conn.TokenHeader)
 		}
 	}
-	return m, true
+	return m, nil
 }
 
 // registerProxies connects to upstream MCP servers and re-exports their tools.
-func registerProxies(ctx context.Context, s *server.MCPServer, cfg *config.Config, tm *tunnelManager) {
+func registerProxies(ctx context.Context, s *server.MCPServer, cfg *config.Config, tm *tunnelManager, book *toolBook) {
 	var mounts []proxy.Mount
 
 	for _, conn := range cfg.AllConnections() {
@@ -264,16 +269,21 @@ func registerProxies(ctx context.Context, s *server.MCPServer, cfg *config.Confi
 
 		// Token, custom-header, and/or no-auth mounts — all routed through the
 		// connection's tunnel when set (fail-closed if it's unavailable).
-		m, ok := newProxyTokenMount(conn, conn.Token, tm)
-		if !ok {
-			log.Printf("[mux] Skipping proxy %q: tunnel %q not available", conn.Name, conn.Tunnel)
+		m, err := newProxyTokenMount(conn, conn.Token, tm)
+		if err != nil {
+			log.Printf("[mux] Skipping proxy %q: %v", conn.Name, err)
 			continue
 		}
 		mounts = append(mounts, m)
 	}
 
-	if len(mounts) > 0 {
-		proxy.RegisterMounts(ctx, s, mounts)
+	for _, m := range mounts {
+		names, err := proxy.RegisterMount(ctx, s, m)
+		if err != nil {
+			log.Printf("[proxy] skipping %s: %v", m.Name, err)
+			continue
+		}
+		book.record(m.Name, names, nil)
 	}
 }
 
@@ -334,14 +344,6 @@ func retryAfterVaultUnlock(ctx context.Context, s *server.MCPServer, cfg *config
 		log.Printf("[vault] Retry: provisioned %q: %d tunnels, %d connections", label, len(provResp.Tunnels), len(provResp.Connections))
 	}
 
-	// Build set of already-registered tool prefixes
-	registered := make(map[string]bool)
-	for name := range s.ListTools() {
-		if idx := strings.Index(name, "_"); idx > 0 {
-			registered[name[:idx]] = true
-		}
-	}
-
 	count := 0
 
 	// Retry proxy connections (bearer token and OAuth)
@@ -349,7 +351,7 @@ func retryAfterVaultUnlock(ctx context.Context, s *server.MCPServer, cfg *config
 		if !config.IsProxyType(conn.Type) || !conn.Enabled() {
 			continue
 		}
-		if registered[conn.Name] {
+		if book.has(conn.Name) {
 			continue
 		}
 
@@ -369,35 +371,42 @@ func retryAfterVaultUnlock(ctx context.Context, s *server.MCPServer, cfg *config
 			if token == "" && conn.Tunnel == "" && len(conn.Headers) == 0 {
 				continue
 			}
-			m, ok := newProxyTokenMount(conn, token, tm)
-			if !ok {
-				// Tunnel still not up — a later unlock/retry may resolve it.
+			m, err := newProxyTokenMount(conn, token, tm)
+			if err != nil {
+				// A tunnel may still come up — a later unlock/retry sees it.
+				log.Printf("[vault] Retry: skipping proxy %q: %v", conn.Name, err)
 				continue
 			}
 			mount = m
 		}
 
 		mountCtx, mountCancel := context.WithTimeout(ctx, 30*time.Second)
-		if err := proxy.RegisterMount(mountCtx, s, mount); err != nil {
+		if names, err := proxy.RegisterMount(mountCtx, s, mount); err != nil {
 			log.Printf("[vault] Retry: proxy %s failed: %v", conn.Name, err)
 		} else {
+			book.record(conn.Name, names, nil)
 			log.Printf("[vault] Retry: proxy %s connected", conn.Name)
-			registered[conn.Name] = true
 			count++
 		}
 		mountCancel()
 	}
 
 	// Retry connections that need a secret from the vault: database passwords,
-	// and the ssh key (its absence is what made Enabled() false at startup, so
-	// the secrets are resolved into the local copy before that check).
+	// tokens and the ssh key (their absence is what made Enabled() false at
+	// startup, so the secrets are resolved into the local copy before that
+	// check).
 	for _, conn := range cfg.AllConnections() {
-		if config.IsProxyType(conn.Type) || registered[conn.Name] {
+		if config.IsProxyType(conn.Type) || book.has(conn.Name) {
 			continue
 		}
 		if conn.Password == "" {
 			if pw, _ := config.GetSecret(conn.Name + "-password"); pw != "" {
 				conn.Password = pw
+			}
+		}
+		if conn.Token == "" {
+			if v, _ := config.GetSecret(conn.Name + "-token"); v != "" {
+				conn.Token = v
 			}
 		}
 		if conn.Type == config.TypeSSH {
@@ -488,46 +497,29 @@ func (r *simpleReloader) unregisterConnection(name string) {
 }
 
 func (r *simpleReloader) registerProxy(conn config.Connection) {
+	var mount proxy.Mount
 	if conn.OAuth {
 		tokenStore := config.NewKeychainTokenStore(conn.Name)
 		if !tokenStore.HasToken() {
 			return
 		}
-		mount := oauthProxyMount(conn.Name, conn.URL, r.cfg.Server.Port, tokenStore)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := proxy.RegisterMount(ctx, r.mcpServer, mount); err != nil {
-			log.Printf("[mux] Warning: proxy %s not available: %v", conn.Name, err)
-			return
-		}
-		r.trackProxyTools(conn.Name)
+		mount = oauthProxyMount(conn.Name, conn.URL, r.cfg.Server.Port, tokenStore)
 	} else {
 		// Token, custom-header, and/or no-auth mount — routed through the
 		// connection's tunnel when set (fail-closed if it's unavailable).
-		mount, ok := newProxyTokenMount(conn, conn.Token, r.tm)
-		if !ok {
-			log.Printf("[mux] Skipping proxy %q: tunnel %q not available", conn.Name, conn.Tunnel)
+		m, err := newProxyTokenMount(conn, conn.Token, r.tm)
+		if err != nil {
+			log.Printf("[mux] Skipping proxy %q: %v", conn.Name, err)
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := proxy.RegisterMount(ctx, r.mcpServer, mount); err != nil {
-			log.Printf("[mux] Warning: proxy %s not available: %v", conn.Name, err)
-			return
-		}
-		r.trackProxyTools(conn.Name)
+		mount = m
 	}
-}
-
-// Registered tool names are sanitized (see config.SanitizeToolName), so the
-// prefix must be sanitized the same way.
-func (r *simpleReloader) trackProxyTools(connName string) {
-	prefix := config.SanitizeToolName(connName) + "_"
-	var names []string
-	for name := range r.mcpServer.ListTools() {
-		if strings.HasPrefix(name, prefix) {
-			names = append(names, name)
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	names, err := proxy.RegisterMount(ctx, r.mcpServer, mount)
+	if err != nil {
+		log.Printf("[mux] Warning: proxy %s not available: %v", conn.Name, err)
+		return
 	}
-	r.book.record(connName, names, nil)
+	r.book.record(conn.Name, names, nil)
 }

@@ -137,8 +137,13 @@ All fields use **camelCase** JSON keys.
 | `secure` | boolean | no | TLS for ClickHouse HTTP (default: false) |
 | `url` | string | proxy/http/api | Endpoint URL. bunq: `https://api.bunq.com` (default) or the sandbox host. hetzner-cloud: `https://api.hetzner.cloud` (default). |
 | `token` | string | no | API key or Bearer token. If omitted, mux checks the secret store for `{name}-token`. |
+| `tokenScheme` | string | no | http, proxy: how the token is sent — `"bearer"` (default) or `"basic"`; http also `"google-service-account"`: `token` is then the JSON key file of the service account and `scopes` is required. See [connections.md](connections.md#google-apis-with-a-service-account). |
+| `basicSuffix` | string | no | http, proxy: fixed password component for `tokenScheme: "basic"` |
+| `tokenHeader` | string | no | http, proxy: header that carries the token instead of `Authorization: Bearer` |
+| `headers` | object | no | http, proxy: extra headers sent with every request, name → value |
+| `insecureSkipVerify` | boolean | no | http: accept any TLS certificate (default: false). For internal hosts whose certificate the clients cannot verify. Unlike `insecureHostKey` on a tunnel this is honoured: the server chooses the `url` too, and could just as well name an `http` one. |
 | `oauth` | boolean | no | Use OAuth 2.0 + PKCE for proxy connections (default: false). The `sentry`, `notion`, `asana-mcp`, and `higgsfield` types force `oauth: true` regardless of the JSON value — these proxy types only support OAuth. |
-| `scopes` | string | no | OAuth scopes. Used by `microsoft-graph` and OAuth proxy types (e.g. `higgsfield` defaults to `openid email offline_access`). |
+| `scopes` | string | no | OAuth scopes. Used by `microsoft-graph`, OAuth proxy types (e.g. `higgsfield` defaults to `openid email offline_access`) and http with `tokenScheme: "google-service-account"`. |
 | `tunnel` | string | no | Name of a tunnel to route through |
 | `instructions` | string | no | Instructions for AI agents describing the connection |
 | `monthlyLimit` | integer | no | Monthly request limit (brave only) |
