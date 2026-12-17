@@ -998,7 +998,7 @@ instructions = "Google Search Console. GET /webmasters/v3/sites lists the proper
 
 - **Access** comes from the product, not from the scope alone: add the service account's address (`client_email`) as a user there, e.g. in the Search Console property.
 - **Read-only access** is set at Google — a read-only scope where the API has one, and a reading role for the service account. `read_only = true` removes the `request` tool, and several Google APIs send their queries as POST (`searchAnalytics/query` does).
-- **Google Ads** also wants a `developer-token` header, and a `login-customer-id` header for access through a manager account. Both go into `headers`, which `config.toml` holds in clear text.
+- **Google Ads** (scope `https://www.googleapis.com/auth/adwords`) needs a `login-customer-id` header when the service account reaches the customer through a manager account; set it in `headers`. Google ended developer tokens in September 2026, the Cloud project's access level takes their place.
 - `url` must be `https`, and neither `token_header` nor `insecure_skip_verify` can be combined with this scheme.
 - With `tunnel` set, the sign-in goes through the tunnel as well, so Google's token endpoint has to be reachable from its far end.
 
