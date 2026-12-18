@@ -3,21 +3,13 @@ package tools
 import (
 	"bytes"
 	"context"
-	"crypto"
-	"crypto/rsa"
-	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
-	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -26,46 +18,28 @@ import (
 )
 
 const (
-	gtmBaseURL  = "https://tagmanager.googleapis.com/tagmanager/v2"
-	gtmTokenURL = "https://oauth2.googleapis.com/token"
-	gtmScope    = "https://www.googleapis.com/auth/tagmanager.edit.containers https://www.googleapis.com/auth/tagmanager.publish"
-	gtmMaxBody  = 1024 * 1024 // 1 MB
+	gtmBaseURL = "https://tagmanager.googleapis.com/tagmanager/v2"
+	gtmMaxBody = 1024 * 1024 // 1 MB
+
+	// gtmScopes is what the tools need, per Google's discovery document: the
+	// containers scope covers everything inside a workspace, creating and
+	// publishing a version have one scope each. What the service account may
+	// do is decided by its permission on the container, not by this list.
+	gtmScopes = "https://www.googleapis.com/auth/tagmanager.edit.containers " +
+		"https://www.googleapis.com/auth/tagmanager.edit.containerversions " +
+		"https://www.googleapis.com/auth/tagmanager.publish"
 )
 
 // GoogleTagManager wraps the GTM API v2 as MCP tools.
 type GoogleTagManager struct {
-	client *http.Client
-	sa     serviceAccount
-
-	mu          sync.Mutex
-	accessToken string
-	tokenExpiry time.Time
-}
-
-type serviceAccount struct {
-	ClientEmail string `json:"client_email"`
-	PrivateKey  string `json:"private_key"`
-	TokenURI    string `json:"token_uri"`
+	client  *http.Client
+	google  *googleTokenSource
+	baseURL string // gtmBaseURL; tests put a server of their own here
 }
 
 // NewGoogleTagManager creates a GTM connection from config.
 // The service account JSON key must be stored in the keychain under {name}-token.
 func NewGoogleTagManager(conn config.Connection, dialer Dialer) (*GoogleTagManager, error) {
-	if conn.Token == "" {
-		return nil, fmt.Errorf("google-tagmanager: service account JSON key is required (store in keychain as %s-token)", conn.Name)
-	}
-
-	var sa serviceAccount
-	if err := json.Unmarshal([]byte(conn.Token), &sa); err != nil {
-		return nil, fmt.Errorf("google-tagmanager: invalid service account JSON: %w", err)
-	}
-	if sa.ClientEmail == "" || sa.PrivateKey == "" {
-		return nil, fmt.Errorf("google-tagmanager: service account JSON must contain client_email and private_key")
-	}
-	if sa.TokenURI == "" {
-		sa.TokenURI = gtmTokenURL
-	}
-
 	transport := &http.Transport{
 		ResponseHeaderTimeout: 30 * time.Second,
 		TLSClientConfig:       &tls.Config{},
@@ -76,13 +50,28 @@ func NewGoogleTagManager(conn config.Connection, dialer Dialer) (*GoogleTagManag
 		}
 	}
 
-	return &GoogleTagManager{
-		client: &http.Client{
-			Transport: transport,
-			Timeout:   60 * time.Second,
-		},
-		sa: sa,
-	}, nil
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   60 * time.Second,
+	}
+	google, err := newGoogleTokenSource(conn.Name, conn.Token, gtmScopes, client)
+	if err != nil {
+		return nil, fmt.Errorf("google-tagmanager: %w", err)
+	}
+	return &GoogleTagManager{client: client, google: google, baseURL: gtmBaseURL}, nil
+}
+
+// Probe is the connection test: it lists the accounts and returns the address
+// of the service account it did that as.
+func (g *GoogleTagManager) Probe(ctx context.Context) (string, error) {
+	data, status, err := g.doGTM(ctx, http.MethodGet, "accounts", nil)
+	if err != nil {
+		return "", err
+	}
+	if status >= 400 {
+		return "", fmt.Errorf("GTM API error (HTTP %d): %s", status, truncate(string(data), 500))
+	}
+	return g.google.email, nil
 }
 
 // Tools returns the MCP tools for GTM.
@@ -187,91 +176,12 @@ func (g *GoogleTagManager) Tools() []ToolDef {
 	}
 }
 
-// --- Auth: Service Account JWT → Access Token ---
-
-func (g *GoogleTagManager) getToken(ctx context.Context) (string, error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	if g.accessToken != "" && time.Now().Before(g.tokenExpiry) {
-		return g.accessToken, nil
-	}
-
-	now := time.Now()
-	claims := map[string]any{
-		"iss":   g.sa.ClientEmail,
-		"scope": gtmScope,
-		"aud":   g.sa.TokenURI,
-		"iat":   now.Unix(),
-		"exp":   now.Add(time.Hour).Unix(),
-	}
-
-	header := map[string]string{"alg": "RS256", "typ": "JWT"}
-	hdrJSON, _ := json.Marshal(header)
-	clmJSON, _ := json.Marshal(claims)
-
-	unsigned := base64URLEncode(hdrJSON) + "." + base64URLEncode(clmJSON)
-
-	block, _ := pem.Decode([]byte(g.sa.PrivateKey))
-	if block == nil {
-		return "", fmt.Errorf("failed to parse PEM block from private key")
-	}
-	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-	if err != nil {
-		return "", fmt.Errorf("parse private key: %w", err)
-	}
-	rsaKey, ok := key.(*rsa.PrivateKey)
-	if !ok {
-		return "", fmt.Errorf("private key is not RSA")
-	}
-
-	hash := sha256.Sum256([]byte(unsigned))
-	sig, err := rsa.SignPKCS1v15(nil, rsaKey, crypto.SHA256, hash[:])
-	if err != nil {
-		return "", fmt.Errorf("sign JWT: %w", err)
-	}
-
-	jwt := unsigned + "." + base64URLEncode(sig)
-
-	// Exchange JWT for access token
-	form := url.Values{
-		"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
-		"assertion":  {jwt},
-	}
-	resp, err := g.client.PostForm(g.sa.TokenURI, form)
-	if err != nil {
-		return "", fmt.Errorf("token exchange request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("token exchange failed (HTTP %d): %s", resp.StatusCode, body)
-	}
-
-	var tokenResp struct {
-		AccessToken string `json:"access_token"`
-		ExpiresIn   int    `json:"expires_in"`
-	}
-	if err := json.Unmarshal(body, &tokenResp); err != nil {
-		return "", fmt.Errorf("parse token response: %w", err)
-	}
-
-	g.accessToken = tokenResp.AccessToken
-	g.tokenExpiry = now.Add(time.Duration(tokenResp.ExpiresIn-60) * time.Second) // refresh 60s early
-	return g.accessToken, nil
-}
-
-func base64URLEncode(data []byte) string {
-	return strings.TrimRight(base64.URLEncoding.EncodeToString(data), "=")
-}
-
 // --- HTTP helpers ---
 
 func (g *GoogleTagManager) doGTM(ctx context.Context, method, path string, body any) ([]byte, int, error) {
-	token, err := g.getToken(ctx)
+	token, err := g.google.Token(ctx)
 	if err != nil {
-		return nil, 0, fmt.Errorf("auth: %w", err)
+		return nil, 0, err
 	}
 
 	var reqBody io.Reader
@@ -283,7 +193,7 @@ func (g *GoogleTagManager) doGTM(ctx context.Context, method, path string, body 
 		reqBody = bytes.NewReader(b)
 	}
 
-	reqURL := gtmBaseURL + "/" + strings.TrimLeft(path, "/")
+	reqURL := g.baseURL + "/" + strings.TrimLeft(path, "/")
 	req, err := http.NewRequestWithContext(ctx, method, reqURL, reqBody)
 	if err != nil {
 		return nil, 0, fmt.Errorf("create request: %w", err)
@@ -299,6 +209,9 @@ func (g *GoogleTagManager) doGTM(ctx context.Context, method, path string, body 
 		return nil, 0, fmt.Errorf("request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		g.google.Reject(token)
+	}
 
 	data, marker, err := readBodyLimited(resp, gtmMaxBody, "google-tagmanager-response.json", "google-tagmanager")
 	if err != nil {

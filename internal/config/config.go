@@ -147,7 +147,7 @@ type Connection struct {
 	Scopes       string `toml:"scopes,omitempty" json:"scopes,omitempty"`
 	Instructions string `toml:"instructions,omitempty" json:"instructions,omitempty"`
 	TokenHeader  string `toml:"token_header,omitempty" json:"tokenHeader,omitempty"`  // custom header name for token (default: "Authorization: Bearer {token}")
-	TokenScheme  string `toml:"token_scheme,omitempty" json:"tokenScheme,omitempty"`  // auth scheme: "" (bearer) or "basic"
+	TokenScheme  string `toml:"token_scheme,omitempty" json:"tokenScheme,omitempty"`  // see TokenScheme* constants in token_auth.go (default: bearer)
 	BasicSuffix  string `toml:"basic_suffix,omitempty" json:"basicSuffix,omitempty"`  // non-secret constant placed after the token in Basic auth (token:suffix) when token_scheme=basic; a public constant, not a secret (e.g. Graylog "token", GitHub "x-oauth-basic")
 	Tunnel       string `toml:"tunnel,omitempty" json:"tunnel,omitempty"`             // name of a defined tunnel
 	MonthlyLimit int    `toml:"monthly_limit,omitzero" json:"monthlyLimit,omitempty"` // optional request limit per month
@@ -157,6 +157,11 @@ type Connection struct {
 	// types), e.g. API version headers like "Notion-Version: 2022-06-28". The
 	// vault-managed token header always wins over an entry of the same name.
 	Headers map[string]string `toml:"headers,omitempty" json:"headers,omitempty"`
+
+	// InsecureSkipVerify (http type) accepts any TLS certificate, for an
+	// internal host whose certificate this machine cannot verify. Whoever
+	// can answer in that host's place then receives the token.
+	InsecureSkipVerify bool `toml:"insecure_skip_verify,omitempty" json:"insecureSkipVerify,omitempty"`
 
 	// ProtectedFields and SetOnceFields are write guards for connection types
 	// that edit issue fields (youtrack-rest). Entries read "Project:Field" or
@@ -237,6 +242,9 @@ type Connection struct {
 // Enabled reports whether the connection has enough config to attempt a connection.
 func (c *Connection) Enabled() bool {
 	switch {
+	case c.Type == TypeHTTP && c.TokenScheme == TokenSchemeGoogleServiceAccount:
+		// Unlike a plain API token, the key is not optional here.
+		return c.URL != "" && c.Token != ""
 	case IsProxyType(c.Type), c.Type == TypeHTTP:
 		return c.URL != ""
 	case c.Type == TypeMicrosoftGraph:
@@ -860,7 +868,9 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// ApplyConnectionDefaults fills in what a connection of its type leaves open.
 func ApplyConnectionDefaults(c *Connection) {
+	c.TokenScheme = strings.ToLower(strings.TrimSpace(c.TokenScheme))
 	switch c.Type {
 	case TypeMariaDB:
 		if c.Port == 0 {

@@ -133,7 +133,7 @@ export class Connection {
         }
         if (/** @type {any} */(false)) {
             /**
-             * auth scheme: "" (bearer) or "basic"
+             * see TokenScheme* constants in token_auth.go (default: bearer)
              * @member
              * @type {string | undefined}
              */
@@ -180,6 +180,16 @@ export class Connection {
              * @type {{ [_ in string]?: string } | undefined}
              */
             this["headers"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * InsecureSkipVerify (http type) accepts any TLS certificate, for an
+             * internal host whose certificate this machine cannot verify. Whoever
+             * can answer in that host's place then receives the token.
+             * @member
+             * @type {boolean | undefined}
+             */
+            this["insecureSkipVerify"] = undefined;
         }
         if (/** @type {any} */(false)) {
             /**
@@ -258,13 +268,16 @@ export class Connection {
         }
         if (/** @type {any} */(false)) {
             /**
-             * Nylas connection type (TypeNylas): a mailbox behind the Nylas API.
+             * Nylas connection type (TypeNylas): mailboxes behind the Nylas API.
              * Region selects the API host ("us", the default, or "eu" — the region
-             * of the Nylas application that owns the grant). GrantID names the
-             * connected mailbox; when it is empty, User must carry the mailbox
-             * address and mux looks the grant up by it. User is also the account's
-             * own address for the reply logic; left empty, it is read from the grant.
-             * AllowSend and FromName are shared with the imap type.
+             * of the Nylas application that owns the grants). GrantID names the
+             * connected mailbox; when it is empty and User carries the mailbox
+             * address, mux looks the grant up by it. User is also the account's own
+             * address for the reply logic; left empty, it is read from the grant.
+             * With both empty the connection is in application mode: the key serves
+             * every grant of the application and the mail tools take the mailbox as
+             * an argument. AllowSend and FromName are shared with the imap type;
+             * ReadOnly keeps the reading tools only.
              * @member
              * @type {string | undefined}
              */
@@ -276,6 +289,30 @@ export class Connection {
              * @type {string | undefined}
              */
             this["grantId"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * Hetzner Cloud connection type (TypeHetznerCloud): one project behind
+             * the Cloud API, the token is Token / {name}-token, URL defaults to
+             * https://api.hetzner.cloud. AllowLifecycle admits the operations that
+             * cost money or destroy data or availability — creating billed resources,
+             * every delete, resize, change of type, rebuild, hard power cut, backups
+             * and snapshots, zone import; without it a writable connection changes
+             * labels, names, DNS records, firewall rules, attachments and the like.
+             * ProtectedResources lists resources ("name", "kind:name", patterns with
+             * *) the connection never changes, acts on or deletes, whatever the other
+             * switches say. Both enforced in code, like the field guards above.
+             * @member
+             * @type {boolean | undefined}
+             */
+            this["allowLifecycle"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string[] | undefined}
+             */
+            this["protectedResources"] = undefined;
         }
         if (/** @type {any} */(false)) {
             /**
@@ -319,30 +356,6 @@ export class Connection {
              */
             this["denyCommands"] = undefined;
         }
-        if (/** @type {any} */(false)) {
-            /**
-             * Hetzner Cloud connection type (TypeHetznerCloud): one project behind
-             * the Cloud API, the token is Token / {name}-token, URL defaults to
-             * https://api.hetzner.cloud. AllowLifecycle admits the operations that
-             * cost money or destroy data or availability — creating billed resources,
-             * every delete, resize, change of type, rebuild, hard power cut, backups
-             * and snapshots, zone import; without it a writable connection changes
-             * labels, names, DNS records, firewall rules, attachments and the like.
-             * ProtectedResources lists resources ("name", "kind:name", patterns with
-             * *) the connection never changes, acts on or deletes, whatever the other
-             * switches say. Both enforced in code, like the field guards above.
-             * @member
-             * @type {boolean | undefined}
-             */
-            this["allowLifecycle"] = undefined;
-        }
-        if (/** @type {any} */(false)) {
-            /**
-             * @member
-             * @type {string[] | undefined}
-             */
-            this["protectedResources"] = undefined;
-        }
 
         Object.assign(this, $$source);
     }
@@ -354,29 +367,29 @@ export class Connection {
      */
     static createFrom($$source = {}) {
         const $$createField21_0 = $$createType0;
-        const $$createField22_0 = $$createType1;
         const $$createField23_0 = $$createType1;
-        const $$createField32_0 = $$createType1;
-        const $$createField33_0 = $$createType1;
-        const $$createField35_0 = $$createType1;
+        const $$createField24_0 = $$createType1;
+        const $$createField34_0 = $$createType1;
+        const $$createField38_0 = $$createType1;
+        const $$createField39_0 = $$createType1;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("headers" in $$parsedSource) {
             $$parsedSource["headers"] = $$createField21_0($$parsedSource["headers"]);
         }
         if ("protectedFields" in $$parsedSource) {
-            $$parsedSource["protectedFields"] = $$createField22_0($$parsedSource["protectedFields"]);
+            $$parsedSource["protectedFields"] = $$createField23_0($$parsedSource["protectedFields"]);
         }
         if ("setOnceFields" in $$parsedSource) {
-            $$parsedSource["setOnceFields"] = $$createField23_0($$parsedSource["setOnceFields"]);
-        }
-        if ("allowCommands" in $$parsedSource) {
-            $$parsedSource["allowCommands"] = $$createField32_0($$parsedSource["allowCommands"]);
-        }
-        if ("denyCommands" in $$parsedSource) {
-            $$parsedSource["denyCommands"] = $$createField33_0($$parsedSource["denyCommands"]);
+            $$parsedSource["setOnceFields"] = $$createField24_0($$parsedSource["setOnceFields"]);
         }
         if ("protectedResources" in $$parsedSource) {
-            $$parsedSource["protectedResources"] = $$createField35_0($$parsedSource["protectedResources"]);
+            $$parsedSource["protectedResources"] = $$createField34_0($$parsedSource["protectedResources"]);
+        }
+        if ("allowCommands" in $$parsedSource) {
+            $$parsedSource["allowCommands"] = $$createField38_0($$parsedSource["allowCommands"]);
+        }
+        if ("denyCommands" in $$parsedSource) {
+            $$parsedSource["denyCommands"] = $$createField39_0($$parsedSource["denyCommands"]);
         }
         return new Connection(/** @type {Partial<Connection>} */($$parsedSource));
     }

@@ -710,6 +710,15 @@ export class SaveConnectionRequest {
         }
         if (/** @type {any} */(false)) {
             /**
+             * http connection type. The checkbox is always sent by the form, so false
+             * switches certificate verification back on.
+             * @member
+             * @type {boolean | undefined}
+             */
+            this["insecureSkipVerify"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
              * youtrack-rest write guards, newline-separated "Project:Field" entries.
              * @member
              * @type {string | undefined}

@@ -71,11 +71,13 @@ var AllTypes = []TypeDef{
 	}},
 	{Type: TypeHTTP, Label: "HTTP API", Fields: []TypeField{
 		{Key: "url", Label: "Base URL", Placeholder: "https://api.example.com"},
-		{Key: "token", Label: "API Token (optional)", Placeholder: "Bearer token", Secret: true},
-		{Key: "token_scheme", Label: "Token Scheme (optional)", Placeholder: "bearer (default) | basic"},
+		{Key: "token", Label: "API Token (optional)", Placeholder: "API token, or the JSON key of a Google service account", Secret: true},
+		{Key: "token_scheme", Label: "Token Scheme (optional)", Placeholder: "bearer (default) | basic | google-service-account"},
+		{Key: "scopes", Label: "Scopes (google-service-account)", Placeholder: "https://www.googleapis.com/auth/webmasters.readonly"},
 		{Key: "basic_suffix", Label: "Basic Suffix (optional)", Placeholder: "non-secret constant after 'token:' when scheme=basic (e.g. 'token')"},
 		{Key: "token_header", Label: "Token Header (optional)", Placeholder: "Authorization: Bearer (default)"},
 		{Key: "headers", Label: "Headers (optional)", Placeholder: "One \"Name: Value\" per line, e.g. Notion-Version: 2022-06-28", Multiline: true},
+		{Key: "insecure_skip_verify", Label: "Accept any TLS certificate (insecure)", Checkbox: true},
 	}},
 	{Type: TypeFirecrawl, Label: "Firecrawl", Fields: []TypeField{
 		{Key: "url", Label: "API URL", Placeholder: "https://api.firecrawl.dev (default)"},

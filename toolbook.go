@@ -38,6 +38,13 @@ func (b *toolBook) record(conn string, names []string, closer io.Closer) {
 	}
 }
 
+// has reports whether tools are recorded for a connection.
+func (b *toolBook) has(conn string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.tools[conn]) > 0
+}
+
 // remove deletes the recorded tools of a connection from s and closes its
 // closers.
 func (b *toolBook) remove(s *server.MCPServer, conn string) {

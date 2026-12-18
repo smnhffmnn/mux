@@ -442,7 +442,7 @@ More info: https://github.com/smnhffmnn/mux
 	// Register proxy mounts
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	registerProxies(ctx, s, cfg, tm)
+	registerProxies(ctx, s, cfg, tm, book)
 	if blobs != nil {
 		go blobs.Run(ctx.Done(), time.Minute)
 	}

@@ -28,6 +28,7 @@
     token_header: 'tokenHeader',
     token_scheme: 'tokenScheme',
     basic_suffix: 'basicSuffix',
+    insecure_skip_verify: 'insecureSkipVerify',
     protected_fields: 'protectedFields',
     set_once_fields: 'setOnceFields',
     key_file: 'keyFile',

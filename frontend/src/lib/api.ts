@@ -183,6 +183,8 @@ export interface SaveConnectionRequest {
   tokenScheme?: string
   basicSuffix?: string
   headers?: string
+  // http (the checkbox is always sent)
+  insecureSkipVerify?: boolean
   protectedFields?: string
   setOnceFields?: string
   // ssh

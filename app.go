@@ -4,9 +4,7 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"database/sql"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,7 +24,6 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/lib/pq"
-	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
 	"github.com/smnhffmnn/mux/docs/setup"
@@ -172,51 +169,31 @@ func (a *App) oauthMount(name, url string, tokenStore *config.KeychainTokenStore
 
 // registerProxyConnection handles hot-reload for proxy-type connections.
 func (a *App) registerProxyConnection(conn config.Connection) {
+	var mount proxy.Mount
 	if conn.OAuth {
 		tokenStore := config.NewKeychainTokenStore(conn.Name)
 		if !tokenStore.HasToken() {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := proxy.RegisterMount(ctx, a.mcpServer, a.oauthMount(conn.Name, conn.URL, tokenStore)); err != nil {
-			log.Printf("[mux] Warning: proxy %s not available: %v", conn.Name, err)
-			return
-		}
-		// Track the registered tool names
-		a.trackProxyTools(conn.Name)
+		mount = a.oauthMount(conn.Name, conn.URL, tokenStore)
 	} else {
 		// Token, custom-header, and/or no-auth mount — routed through the
 		// connection's tunnel when set (fail-closed if it's unavailable).
-		mount, ok := newProxyTokenMount(conn, conn.Token, a.tm)
-		if !ok {
-			log.Printf("[mux] Skipping proxy %q: tunnel %q not available", conn.Name, conn.Tunnel)
+		m, err := newProxyTokenMount(conn, conn.Token, a.tm)
+		if err != nil {
+			log.Printf("[mux] Skipping proxy %q: %v", conn.Name, err)
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := proxy.RegisterMount(ctx, a.mcpServer, mount); err != nil {
-			log.Printf("[mux] Warning: proxy %s not available: %v", conn.Name, err)
-			return
-		}
-		// Track the registered tool names
-		a.trackProxyTools(conn.Name)
+		mount = m
 	}
-}
-
-// trackProxyTools discovers which tools were registered for a proxy connection
-// by scanning the MCPServer's tool list for the connection prefix. Registered
-// tool names are sanitized (see config.SanitizeToolName), so the prefix must
-// be sanitized the same way.
-func (a *App) trackProxyTools(connName string) {
-	prefix := config.SanitizeToolName(connName) + "_"
-	var names []string
-	for name := range a.mcpServer.ListTools() {
-		if strings.HasPrefix(name, prefix) {
-			names = append(names, name)
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	names, err := proxy.RegisterMount(ctx, a.mcpServer, mount)
+	if err != nil {
+		log.Printf("[mux] Warning: proxy %s not available: %v", conn.Name, err)
+		return
 	}
-	a.book.record(connName, names, nil)
+	a.book.record(conn.Name, names, nil)
 }
 
 // --- Connection type registry ---
@@ -350,6 +327,8 @@ func buildConnInfo(conn config.Connection) ConnInfo {
 					fi.Value = conn.TokenScheme
 				case "basic_suffix":
 					fi.Value = conn.BasicSuffix
+				case "insecure_skip_verify":
+					fi.Value = checkboxValue(conn.InsecureSkipVerify)
 				case "headers":
 					fi.Value = config.FormatHeaderLines(conn.Headers)
 				case "protected_fields":
@@ -597,6 +576,35 @@ func (a *App) SaveConnection(name string, fields SaveConnectionRequest) (*ConnIn
 	}
 	isProvisioned := conn.Source == config.SourceProvisioning
 
+	// How the token is sent is checked before anything is written, with the
+	// values the connection would end up with.
+	auth := *conn
+	if !isProvisioned {
+		if fields.TokenHeader != "" && !config.ValidHeaderName(fields.TokenHeader) {
+			return nil, fmt.Errorf("invalid token_header %q: must be a valid HTTP header name", fields.TokenHeader)
+		}
+		if fields.URL != "" {
+			auth.URL = fields.URL
+		}
+		auth.TokenHeader, auth.TokenScheme, auth.BasicSuffix = fields.TokenHeader, fields.TokenScheme, fields.BasicSuffix
+		if conn.Type == config.TypeHTTP {
+			// Written as sent: cleared scopes are gone, an unticked checkbox
+			// switches certificate verification back on.
+			auth.Scopes = strings.TrimSpace(fields.Scopes)
+			auth.InsecureSkipVerify = fields.InsecureSkipVerify
+		}
+		config.ApplyConnectionDefaults(&auth)
+		if auth.TokenScheme == config.TokenSchemeBasic && auth.TokenHeader != "" {
+			return nil, fmt.Errorf("token_scheme=basic ignores token_header (Basic always uses the Authorization header) — set only one")
+		}
+	}
+	if fields.Token != "" {
+		auth.Token = fields.Token
+	}
+	if err := config.ValidateTokenAuth(auth); err != nil {
+		return nil, err
+	}
+
 	if !isProvisioned {
 		if fields.Host != "" {
 			conn.Host = fields.Host
@@ -625,18 +633,10 @@ func (a *App) SaveConnection(name string, fields SaveConnectionRequest) (*ConnIn
 		}
 		conn.Tunnel = fields.Tunnel
 		conn.Instructions = fields.Instructions
-		if fields.TokenHeader != "" && !config.ValidHeaderName(fields.TokenHeader) {
-			return nil, fmt.Errorf("invalid token_header %q: must be a valid HTTP header name", fields.TokenHeader)
+		conn.TokenHeader, conn.TokenScheme, conn.BasicSuffix = auth.TokenHeader, auth.TokenScheme, auth.BasicSuffix
+		if conn.Type == config.TypeHTTP {
+			conn.Scopes, conn.InsecureSkipVerify = auth.Scopes, auth.InsecureSkipVerify
 		}
-		conn.TokenHeader = fields.TokenHeader
-		if fields.TokenScheme != "" && fields.TokenScheme != "bearer" && fields.TokenScheme != "basic" {
-			return nil, fmt.Errorf("invalid token_scheme %q: must be 'bearer' or 'basic'", fields.TokenScheme)
-		}
-		if fields.TokenScheme == "basic" && fields.TokenHeader != "" {
-			return nil, fmt.Errorf("token_scheme=basic ignores token_header (Basic always uses the Authorization header) — set only one")
-		}
-		conn.TokenScheme = fields.TokenScheme
-		conn.BasicSuffix = fields.BasicSuffix
 		headers, err := config.ParseHeaderLines(fields.Headers)
 		if err != nil {
 			return nil, fmt.Errorf("invalid headers: %w", err)
@@ -1599,15 +1599,12 @@ func tunnelUnavailable(conn config.Connection) testResponse {
 // testHTTPClient returns the HTTP client a connection test must use: routed
 // through the connection's tunnel when one is set — like every live
 // registration path, fail-closed (ok=false) when that tunnel is unavailable —
-// and a direct client otherwise. TLS verification follows insecureTLS in both
-// branches, mirroring the live tools: the http connection type always skips
-// (internal/tools/http.go), every API type verifies even through a tunnel.
-// Proxy-type tests don't come through here — they share proxyTunnelClient
+// and a direct client otherwise. It verifies certificates in both cases, as the
+// live API types do. The http type tests through tools.HTTP.Probe instead,
+// because insecure_skip_verify is its own. Proxy-type tests don't come through here — they share proxyTunnelClient
 // with the live mounts via newProxyTokenMount.
-func (a *App) testHTTPClient(conn config.Connection, timeout time.Duration, insecureTLS bool) (*http.Client, bool) {
-	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: insecureTLS},
-	}
+func (a *App) testHTTPClient(conn config.Connection, timeout time.Duration) (*http.Client, bool) {
+	tr := &http.Transport{}
 	if conn.Tunnel != "" {
 		t := a.tm.Get(conn.Tunnel)
 		if t == nil {
@@ -1755,7 +1752,9 @@ func (a *App) testHTTP(conn config.Connection) testResponse {
 	}
 
 	testURL := conn.URL
-	if conn.Source == config.SourceProvisioning {
+	// A Google access token is for the Google API only, not for the server
+	// that delivered the connection.
+	if conn.Source == config.SourceProvisioning && conn.TokenScheme != config.TokenSchemeGoogleServiceAccount {
 		if epName, ok := a.cfg.ConnectionEndpointName(conn.Name); ok {
 			if ep := a.cfg.FindProvisioning(epName); ep != nil && ep.Endpoint != "" {
 				testURL = ep.Endpoint
@@ -1765,32 +1764,29 @@ func (a *App) testHTTP(conn config.Connection) testResponse {
 		}
 	}
 
-	httpClient, ok := a.testHTTPClient(conn, 10*time.Second, true)
-	if !ok {
-		return tunnelUnavailable(conn)
-	}
-	// Mirror the live http tool's auth handling (internal/tools/http.go):
-	// static extra headers plus the token under its configured scheme.
-	headers := map[string]string{}
-	for k, v := range conn.Headers {
-		headers[k] = v
-	}
-	if conn.Token != "" {
-		switch {
-		case conn.TokenScheme == "basic":
-			cred := base64.StdEncoding.EncodeToString([]byte(conn.Token + ":" + conn.BasicSuffix))
-			headers["Authorization"] = "Basic " + cred
-		case conn.TokenHeader != "":
-			headers[conn.TokenHeader] = conn.Token
-		default:
-			headers["Authorization"] = "Bearer " + conn.Token
+	var dialer tools.Dialer
+	if conn.Tunnel != "" {
+		t := a.tm.Get(conn.Tunnel)
+		if t == nil {
+			return tunnelUnavailable(conn)
 		}
+		testLog(conn.Name, "routing through tunnel %q", conn.Tunnel)
+		dialer = t
+	}
+	h, err := tools.NewHTTP(conn, dialer)
+	if err != nil {
+		return testResponse{Connection: conn.Name, Connected: false, Message: err.Error()}
 	}
 
-	status, err := testGet(httpClient, conn.Name, testURL, headers)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	testLog(conn.Name, "GET %s", redactURL(testURL))
+	status, err := h.Probe(ctx, testURL)
 	if err != nil {
+		testLog(conn.Name, "probe failed: %v", err)
 		return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("Connection failed: %v", err)}
 	}
+	testLog(conn.Name, "HTTP %d", status)
 
 	return testResponse{Connection: conn.Name, Connected: true, Message: fmt.Sprintf("Connected: HTTP %d", status)}
 }
@@ -1806,7 +1802,7 @@ func (a *App) testFirecrawl(conn config.Connection) testResponse {
 	}
 	apiURL = strings.TrimRight(apiURL, "/")
 
-	httpClient, ok := a.testHTTPClient(conn, 10*time.Second, false)
+	httpClient, ok := a.testHTTPClient(conn, 10*time.Second)
 	if !ok {
 		return tunnelUnavailable(conn)
 	}
@@ -1845,7 +1841,7 @@ func (a *App) testBrave(conn config.Connection) testResponse {
 	}
 	apiURL = strings.TrimRight(apiURL, "/")
 
-	httpClient, ok := a.testHTTPClient(conn, 10*time.Second, false)
+	httpClient, ok := a.testHTTPClient(conn, 10*time.Second)
 	if !ok {
 		return tunnelUnavailable(conn)
 	}
@@ -1871,7 +1867,7 @@ func (a *App) testOpenAI(conn config.Connection) testResponse {
 	}
 	apiURL = strings.TrimRight(apiURL, "/")
 
-	httpClient, ok := a.testHTTPClient(conn, 10*time.Second, false)
+	httpClient, ok := a.testHTTPClient(conn, 10*time.Second)
 	if !ok {
 		return tunnelUnavailable(conn)
 	}
@@ -1897,7 +1893,7 @@ func (a *App) testElevenLabs(conn config.Connection) testResponse {
 	}
 	apiURL = strings.TrimRight(apiURL, "/")
 
-	httpClient, ok := a.testHTTPClient(conn, 10*time.Second, false)
+	httpClient, ok := a.testHTTPClient(conn, 10*time.Second)
 	if !ok {
 		return tunnelUnavailable(conn)
 	}
@@ -1923,7 +1919,7 @@ func (a *App) testRecraft(conn config.Connection) testResponse {
 	}
 	apiURL = strings.TrimRight(apiURL, "/")
 
-	httpClient, ok := a.testHTTPClient(conn, 10*time.Second, false)
+	httpClient, ok := a.testHTTPClient(conn, 10*time.Second)
 	if !ok {
 		return tunnelUnavailable(conn)
 	}
@@ -1949,7 +1945,7 @@ func (a *App) testIdeogram(conn config.Connection) testResponse {
 	}
 	apiURL = strings.TrimRight(apiURL, "/")
 
-	httpClient, ok := a.testHTTPClient(conn, 10*time.Second, false)
+	httpClient, ok := a.testHTTPClient(conn, 10*time.Second)
 	if !ok {
 		return tunnelUnavailable(conn)
 	}
@@ -1986,7 +1982,7 @@ func (a *App) testMicrosoftGraph(conn config.Connection) testResponse {
 	if conn.ClientID == "" {
 		return testResponse{Connection: conn.Name, Connected: false, Message: "client_id (Azure App Registration ID) not configured"}
 	}
-	httpClient, ok := a.testHTTPClient(conn, 10*time.Second, false)
+	httpClient, ok := a.testHTTPClient(conn, 10*time.Second)
 	if !ok {
 		return tunnelUnavailable(conn)
 	}
@@ -2044,17 +2040,6 @@ func (a *App) testGoogleTagManager(conn config.Connection) testResponse {
 		return testResponse{Connection: conn.Name, Connected: false, Message: "Service account JSON key not configured"}
 	}
 
-	var sa struct {
-		ClientEmail string `json:"client_email"`
-		PrivateKey  string `json:"private_key"`
-	}
-	if err := json.Unmarshal([]byte(conn.Token), &sa); err != nil {
-		return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("Invalid JSON: %v", err)}
-	}
-	if sa.ClientEmail == "" || sa.PrivateKey == "" {
-		return testResponse{Connection: conn.Name, Connected: false, Message: "JSON must contain client_email and private_key"}
-	}
-
 	var dialer tools.Dialer
 	if conn.Tunnel != "" {
 		t := a.tm.Get(conn.Tunnel)
@@ -2073,22 +2058,13 @@ func (a *App) testGoogleTagManager(conn config.Connection) testResponse {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	testLog(conn.Name, "calling GTM API as %s", sa.ClientEmail)
-	result, err := gtm.Tools()[0].Handler(ctx, mcp.CallToolRequest{})
+	testLog(conn.Name, "listing GTM accounts")
+	account, err := gtm.Probe(ctx)
 	if err != nil {
-		return testResponse{Connection: conn.Name, Connected: false, Message: "API call failed: " + err.Error()}
+		testLog(conn.Name, "probe failed: %v", err)
+		return testResponse{Connection: conn.Name, Connected: false, Message: err.Error()}
 	}
-
-	for _, c := range result.Content {
-		if tc, ok := c.(mcp.TextContent); ok {
-			if strings.Contains(tc.Text, "error") && strings.Contains(tc.Text, "401") {
-				return testResponse{Connection: conn.Name, Connected: false, Message: "Authentication failed — check service account permissions"}
-			}
-			return testResponse{Connection: conn.Name, Connected: true, Message: fmt.Sprintf("Connected: %s", sa.ClientEmail)}
-		}
-	}
-
-	return testResponse{Connection: conn.Name, Connected: true, Message: fmt.Sprintf("Connected: %s", sa.ClientEmail)}
+	return testResponse{Connection: conn.Name, Connected: true, Message: "Connected: " + account}
 }
 
 func (a *App) testAsana(conn config.Connection) testResponse {
@@ -2096,7 +2072,7 @@ func (a *App) testAsana(conn config.Connection) testResponse {
 		return testResponse{Connection: conn.Name, Connected: false, Message: "Personal access token not configured"}
 	}
 
-	httpClient, ok := a.testHTTPClient(conn, 10*time.Second, false)
+	httpClient, ok := a.testHTTPClient(conn, 10*time.Second)
 	if !ok {
 		return tunnelUnavailable(conn)
 	}
@@ -2122,7 +2098,7 @@ func (a *App) testGemini(conn config.Connection) testResponse {
 	}
 	apiURL = strings.TrimRight(apiURL, "/")
 
-	httpClient, ok := a.testHTTPClient(conn, 10*time.Second, false)
+	httpClient, ok := a.testHTTPClient(conn, 10*time.Second)
 	if !ok {
 		return tunnelUnavailable(conn)
 	}
@@ -2148,7 +2124,7 @@ func (a *App) testHyperbrowser(conn config.Connection) testResponse {
 	}
 	apiURL = strings.TrimRight(apiURL, "/")
 
-	httpClient, ok := a.testHTTPClient(conn, 10*time.Second, false)
+	httpClient, ok := a.testHTTPClient(conn, 10*time.Second)
 	if !ok {
 		return tunnelUnavailable(conn)
 	}
@@ -2313,7 +2289,7 @@ func (a *App) testMeilisearch(conn config.Connection) testResponse {
 	}
 	baseURL := fmt.Sprintf("%s://%s:%d", scheme, conn.Host, conn.Port)
 
-	httpClient, ok := a.testHTTPClient(conn, 10*time.Second, false)
+	httpClient, ok := a.testHTTPClient(conn, 10*time.Second)
 	if !ok {
 		return tunnelUnavailable(conn)
 	}
@@ -2355,7 +2331,7 @@ func (a *App) testYouTrackAgile(conn config.Connection) testResponse {
 	}
 
 	baseURL := strings.TrimRight(conn.URL, "/")
-	httpClient, ok := a.testHTTPClient(conn, 10*time.Second, false)
+	httpClient, ok := a.testHTTPClient(conn, 10*time.Second)
 	if !ok {
 		return tunnelUnavailable(conn)
 	}
@@ -2502,7 +2478,7 @@ func (a *App) testYouTrackREST(conn config.Connection) testResponse {
 	if err != nil {
 		return testResponse{Connection: conn.Name, Connected: false, Message: err.Error()}
 	}
-	httpClient, ok := a.testHTTPClient(conn, 10*time.Second, false)
+	httpClient, ok := a.testHTTPClient(conn, 10*time.Second)
 	if !ok {
 		return tunnelUnavailable(conn)
 	}
@@ -2607,9 +2583,10 @@ func (a *App) testTokenProxy(conn config.Connection) testResponse {
 		return testResponse{Connection: conn.Name, Connected: false, Message: "Not configured (URL missing)"}
 	}
 
-	mount, ok := newProxyTokenMount(conn, conn.Token, a.tm)
-	if !ok {
-		return tunnelUnavailable(conn)
+	mount, err := newProxyTokenMount(conn, conn.Token, a.tm)
+	if err != nil {
+		testLog(conn.Name, "not probing: %v", err)
+		return testResponse{Connection: conn.Name, Connected: false, Message: err.Error()}
 	}
 	if conn.Tunnel != "" {
 		testLog(conn.Name, "routing through tunnel %q", conn.Tunnel)
@@ -2618,7 +2595,7 @@ func (a *App) testTokenProxy(conn config.Connection) testResponse {
 	switch {
 	case conn.Token == "":
 		testLog(conn.Name, "probing MCP server %s (no token)", redactURL(conn.URL))
-	case conn.TokenScheme == "basic":
+	case conn.TokenScheme == config.TokenSchemeBasic:
 		testLog(conn.Name, "probing MCP server %s (auth: basic, suffix %q)", redactURL(conn.URL), conn.BasicSuffix)
 	case conn.TokenHeader != "":
 		testLog(conn.Name, "probing MCP server %s (auth: header %s)", redactURL(conn.URL), conn.TokenHeader)

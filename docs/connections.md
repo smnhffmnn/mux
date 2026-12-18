@@ -399,7 +399,7 @@ session — in those cases use the Browser-Use agent.
 
 ### Google Tag Manager
 
-Full GTM management via the Tag Manager API v2. Authentication uses a Google service account.
+Full GTM management via the Tag Manager API v2. Authentication uses a Google service account. What it may do is set by its permission on the container: *Edit* for tags, triggers and variables, *Approve* to create versions, *Publish* to publish them.
 
 **Required fields**: `name`, `type`
 
@@ -890,6 +890,8 @@ Auth precedence for the `{name}-token` secret:
 - **`token_scheme = "basic"`** — `Authorization: Basic base64({token}:{basic_suffix})`. The token is the Basic *username* and `basic_suffix` a fixed constant, which is the common API-token-as-Basic idiom (Graylog uses `token`, GitHub `x-oauth-basic`, Stripe an empty value). This lets a user supply just their **raw token** — mux does the base64 encoding — so it is the right choice for a per-user token on a provisioned connection.
 - **`token_header = "X"`** — sends the token verbatim under header `X` (e.g. `x-goog-api-key`).
 
+Any other `token_scheme` is refused, and so is a token that holds a private key: the connection is skipped, and the log says why. Up to v0.57.0 an unknown scheme was sent as Bearer.
+
 `headers` adds extra static headers on every request; the token header wins over a static header of the same name.
 
 When `tunnel` is set, the upstream connection is dialed through that tunnel (WireGuard or SSH) — required for MCP servers that are only routable on an internal network. This is fail-closed: if the tunnel is unavailable the proxy is skipped rather than connected directly.
@@ -951,11 +953,11 @@ Generic HTTP client for any REST API. Useful for internal APIs or services witho
 
 **Required fields**: `name`, `type`, `url`
 
-**Optional fields**: `read_only` (default: false), `token_scheme`, `basic_suffix`, `token_header`, `headers`, `tunnel`, `instructions`
+**Optional fields**: `read_only` (default: false), `token_scheme`, `basic_suffix`, `token_header`, `scopes`, `headers`, `insecure_skip_verify` (default: false), `tunnel`, `instructions`
 
-**Secret**: `{name}-token` in secret store (optional auth token)
+**Secret**: `{name}-token` in secret store (optional auth token; with `token_scheme = "google-service-account"` the JSON key file, required)
 
-By default, the token is sent as `Authorization: Bearer {token}`. Set `token_header` to use a custom header name instead (e.g. `x-goog-api-key` for Google APIs). Set `token_scheme = "basic"` to send `Authorization: Basic base64({token}:{basic_suffix})` — the token is the Basic username (see the MCP Proxy section for the idiom).
+By default, the token is sent as `Authorization: Bearer {token}`. Set `token_header` to use a custom header name instead (e.g. `x-goog-api-key` for Google APIs). Set `token_scheme = "basic"` to send `Authorization: Basic base64({token}:{basic_suffix})` — the token is the Basic username (see the MCP Proxy section for the idiom). Set `token_scheme = "google-service-account"` to [sign in as a Google service account](#google-apis-with-a-service-account). Any other scheme is refused (up to v0.57.0 it was sent as Bearer), and so is a token that holds a private key under another scheme — it would be sent to the API as it is.
 
 Use `headers` for extra headers the API requires on every request, e.g. API version headers. The token header always wins over a custom header of the same name.
 
@@ -979,6 +981,34 @@ instructions = "Internal product API. Use /api/v1/products to list products."
 | `{name}_request` | HTTP request with body (POST, PUT, PATCH, DELETE). Parameters: `path`, `method`, `body` (JSON), `output_file`, and for uploads `file_path`, `file_field` (default `file`), `form_fields`. Available unless `read_only = true`. |
 
 Both tools support an optional `output_file` parameter. When set to an absolute path, the response body is streamed to that file (no size limit) and only metadata (status, content-type, path, size) is returned; set to `"blob"`, the body is stored as a [blob](blobs.md) the agent fetches from mux. Useful for large responses like images or binary data. Without it, a body longer than 100 KB comes back as a 100 KB preview plus the blob holding all of it.
+
+#### Google APIs with a service account
+
+Search Console, Google Ads, Analytics and most other Google APIs take no fixed API key but a short-lived access token. With `token_scheme = "google-service-account"` mux gets that token itself: the secret `{name}-token` holds the contents of the service account's JSON key file, `scopes` names the OAuth scopes, separated by spaces. mux signs in on the first request, keeps the access token in memory and replaces it a minute before it expires (one that lives less than two minutes, at half its life); a token the API answers with 401 is dropped, and the next request signs in again. The key itself is only used to sign and goes to nobody.
+
+```toml
+[[connections]]
+name = "search-console"
+type = "http"
+url = "https://searchconsole.googleapis.com"
+token_scheme = "google-service-account"
+scopes = "https://www.googleapis.com/auth/webmasters.readonly"
+instructions = "Google Search Console. GET /webmasters/v3/sites lists the properties; POST /webmasters/v3/sites/{property, URL-encoded}/searchAnalytics/query returns clicks and impressions."
+```
+
+- **Access** comes from the product, not from the scope alone: add the service account's address (`client_email`) as a user there, e.g. in the Search Console property.
+- **Read-only access** is set at Google — a read-only scope where the API has one, and a reading role for the service account. `read_only = true` removes the `request` tool, and several Google APIs send their queries as POST (`searchAnalytics/query` does).
+- **Google Ads** (scope `https://www.googleapis.com/auth/adwords`) needs a `login-customer-id` header when the service account reaches the customer through a manager account; set it in `headers`. Google ended developer tokens in September 2026, the Cloud project's access level takes their place.
+- `url` must be `https`, and neither `token_header` nor `insecure_skip_verify` can be combined with this scheme.
+- With `tunnel` set, the sign-in goes through the tunnel as well, so Google's token endpoint has to be reachable from its far end.
+
+Google Tag Manager has a [type of its own](#google-tag-manager) with the same sign-in.
+
+#### TLS certificates
+
+mux verifies the server's certificate, through a tunnel too. For an internal host with its own CA, add that CA to the trust store of the machine mux runs on. Where that is not possible, `insecure_skip_verify = true` accepts any certificate on this one connection: whoever can answer in the host's place then receives the token and every uploaded file. mux logs a line for each connection that has it set.
+
+Up to v0.57.0 the `http` type never verified certificates. A connection to a host with a self-signed certificate or a private CA fails after the update until one of the two is done; the error says so. For a provisioned connection the switch is set on the [provisioning server](provisioning.md#connection-object).
 
 #### Uploading files
 
@@ -1165,7 +1195,7 @@ These tools allow AI agents to inspect and modify the mux configuration at runti
 | `connection_list` | List all connections and tunnels with type, source, and whether secrets are set. |
 | `connection_add` | Add a new connection. Parameters: `name`, `type` (required), plus type-specific fields. |
 | `connection_delete` | Delete a local connection together with the secrets stored for it — `{name}-password`, `{name}-token`, the ssh or bunq key and passphrase, the bunq API context, the OAuth tokens and client — so a connection added later under the same name does not inherit them. Its tools are removed at once, also for a connection registered at startup. Refused while the vault is locked (a locked vault cannot delete entries). Kept are keys that also belong to a remaining connection (the token of `foo-oauth` is spelled like the OAuth token of `foo`) and keys in the namespaces of tunnels, the vault and provisioning (`tunnel-…`, `vault-…`, `provisioning-…`). Provisioned connections cannot be deleted. |
-| `secret_set` | Store a secret (vault or keychain, depending on configuration). Write-only. Parameters: `key`, `value` (required). |
+| `secret_set` | Store a secret (vault or keychain, depending on configuration). Write-only. Parameters: `key`, `value` (required). A token its connection cannot use is refused: a private key that would be sent to the server, or a service account key mux cannot read. |
 | `secret_check` | Check which secrets are set (true/false per key, never reveals values). Parameter: `connection` (optional filter). |
 | `tunnel_add` | Add a new tunnel (WireGuard or SSH). Parameters: `name`, `type` (required), plus type-specific fields. |
 | `tunnel_delete` | Delete a local tunnel. Provisioned tunnels cannot be deleted. Parameter: `name` (required). |

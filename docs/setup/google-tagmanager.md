@@ -22,10 +22,10 @@
 
 ## After creating
 
-Click **Test** to verify the connection. mux authenticates with the service account and lists the available containers.
+Click **Test** to verify the connection. mux signs in as the service account and lists the GTM accounts it can see.
 
 ## Notes
 
 - The JSON key contains `client_email` and `private_key` — both are required.
-- The service account needs at least read access to the container in GTM.
+- The service account needs at least read access to the container in GTM. Changing tags, triggers and variables takes the *Edit* permission, creating a version *Approve*, publishing it *Publish*.
 - Paste the entire JSON contents into the field, not the file path.
