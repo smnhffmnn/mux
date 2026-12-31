@@ -305,7 +305,7 @@ TIME            CALL      OUTCOME      DURATION   TOOL                          
 01-02 15:04:12  a41f09c3  ok (1!)      88ms       api_get                               path=/v1/items/7  ← http GET api.example.com:443: 404
 ```
 
-With the default, `arguments = "names"`, the last column lists the names of the arguments (`issue`), and nothing that was said stands behind the arrow. With `summary`, as shown here, a call that did not go well says why at the end of its line: the rule that refused it, its error, or the first operation that failed. `ok (1!)` is a call that returned a result while one of its operations failed. Names and values are the agent's text: one that is not a plain word stands in quotes, so that it cannot pass for a second argument or for the end of the line.
+With the default, `arguments = "names"`, the last column lists the names of the arguments (`issue`), and nothing that was said stands behind the arrow. With `summary`, as shown here, a call that did not go well says why at the end of its line: the rule that refused it, its error, or the first operation that failed. `ok (1!)` is a call that returned a result while one of its operations failed. The arguments stand with the short ones first — a method, an ID, a path in front of a body or a text — and the line is cut where the column ends. Names and values are the agent's text: one that is not a plain word stands in quotes, so that it cannot pass for a second argument or for the end of the line.
 
 A call is named by its ID or the start of it. `show` also takes the start of a trace ID when that names exactly one call.
 
