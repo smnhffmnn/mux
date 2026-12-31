@@ -11,6 +11,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/smnhffmnn/mux/internal/activity"
 	"github.com/smnhffmnn/mux/internal/config"
 )
 
@@ -97,5 +98,25 @@ func TestGTM_ProbeReportsFailures(t *testing.T) {
 	g.baseURL = forbidden.URL
 	if _, err := g.Probe(context.Background()); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Errorf("Probe on HTTP 403: err = %v", err)
+	}
+}
+
+func TestGTM_AccessAndRecord(t *testing.T) {
+	g, _ := newTestGTM(t)
+	requireAccess(t, g.Tools(), "create_tag", "update_tag", "delete_tag", "create_trigger", "create_variable", "create_version", "publish_version")
+
+	// The first call signs in: the sign-in is a request of that call like the
+	// one to the API.
+	res, rec := recordToolCall(t, toolNamed(t, g.Tools(), "list_accounts"), nil)
+	if res.IsError || rec.Access != activity.AccessRead {
+		t.Errorf("list_accounts: %q, access %q", resultText(t, res), rec.Access)
+	}
+	requireHTTPOperation(t, rec, http.MethodPost, http.StatusOK)
+	requireHTTPOperation(t, rec, http.MethodGet, http.StatusOK)
+
+	_, rec = recordToolCall(t, toolNamed(t, g.Tools(), "delete_tag"), map[string]any{"tag_path": "accounts/1/containers/2/workspaces/3/tags/4"})
+	requireHTTPOperation(t, rec, http.MethodDelete, http.StatusOK)
+	if rec.Access != activity.AccessWrite || len(rec.Operations) != 1 {
+		t.Errorf("delete_tag: access %q, %d operations (the token is still good)", rec.Access, len(rec.Operations))
 	}
 }

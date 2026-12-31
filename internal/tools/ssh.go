@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +18,9 @@ import (
 
 	"github.com/smnhffmnn/mux/internal/blob"
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
 	"github.com/smnhffmnn/mux/internal/sshclient"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // SSH connection type: commands and file copies on a remote host.
@@ -53,6 +54,8 @@ func sshExecMaxTimeout() time.Duration { return uploadTimeout }
 // DefaultSSHInstructions are shown to AI clients when a connection has no
 // instructions of its own.
 const DefaultSSHInstructions = `Remote host over SSH. exec runs ONE program with its arguments as a list — no shell, no pipes or globs unless shell=true is allowed on this connection; pass cwd and stdin as parameters. Output is limited inline; pass output_file ("blob" for a blob you fetch from mux, or a path) to keep large stdout. Use dry_run to see the exact command line and whether the connection's policy allows it. download brings a remote file back as a blob (or to a path), upload sends a blob (blob:<id>) or a local file to the host. Every operation is logged on the mux side.`
+
+var sshLog = logging.For("ssh")
 
 // SSH wraps one remote host as MCP tools.
 type SSH struct {
@@ -147,6 +150,9 @@ func (s *SSH) Tools() []ToolDef {
 				mcp.WithBoolean("dry_run", mcp.Description("Do not run: return the exact command line that would be sent and whether the connection's policy allows it.")),
 			),
 			Handler: s.handleExec,
+			// mux cannot know what a command does: a call counts as a write,
+			// whatever it runs. Only a dry run is known to change nothing.
+			Access: AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("download",
@@ -155,6 +161,7 @@ func (s *SSH) Tools() []ToolDef {
 				mcp.WithString("output_file", mcp.Description("Where the file goes: omitted or \"blob\" stores it as a blob you fetch from mux (works from any machine; capped at the store's per-blob size, 256 MiB by default); an absolute local path (supports ~) writes it where you and mux share a disk, without a size limit. An existing file is never overwritten.")),
 			),
 			Handler: s.handleDownload,
+			Access:  AccessRead,
 		},
 	}
 
@@ -168,6 +175,7 @@ func (s *SSH) Tools() []ToolDef {
 				mcp.WithBoolean("overwrite", mcp.Description("Replace an existing remote file. Default false: an existing file is an error.")),
 			),
 			Handler: s.handleUpload,
+			Access:  AccessWrite,
 		})
 	}
 
@@ -285,6 +293,8 @@ func (s *SSH) handleExec(ctx context.Context, req mcp.CallToolRequest) (*mcp.Cal
 	verdict := s.policyVerdict(e)
 
 	if e.dryRun {
+		// Nothing reaches the host.
+		telemetry.SetAccess(ctx, AccessRead)
 		var b strings.Builder
 		fmt.Fprintf(&b, "dry run — nothing was executed\n\nTarget: %s\nCommand line: %s\nPolicy: %s\n", s.client.Target(), cmd, s.policy.describe())
 		if s.policy.usingDefaults {
@@ -300,7 +310,7 @@ func (s *SSH) handleExec(ctx context.Context, req mcp.CallToolRequest) (*mcp.Cal
 	}
 
 	if verdict != "" {
-		sshAudit.record(SSHAuditEntry{Connection: s.name, Target: s.client.Target(), Tool: "exec", Command: cmd, Refused: verdict})
+		recordSSH(ctx, SSHAuditEntry{Connection: s.name, Target: s.client.Target(), Tool: "exec", Command: cmd, Refused: verdict})
 		return mcp.NewToolResultError(verdict), nil
 	}
 
@@ -317,7 +327,7 @@ func (s *SSH) handleExec(ctx context.Context, req mcp.CallToolRequest) (*mcp.Cal
 		}
 		e.outMax = blobMaxBytes()
 	} else if e.outputFile != "" {
-		outPath, err = validateOutputFile(e.outputFile)
+		outPath, err = validateOutputFile(ctx, e.outputFile)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -347,6 +357,8 @@ func (s *SSH) handleExec(ctx context.Context, req mcp.CallToolRequest) (*mcp.Cal
 			}
 		} else {
 			res.outPath = outPath
+			// Kept, complete or not: the result names it either way.
+			recordFileWritten(ctx, outPath, fi.Size())
 		}
 	}
 	entry := SSHAuditEntry{
@@ -360,15 +372,17 @@ func (s *SSH) handleExec(ctx context.Context, req mcp.CallToolRequest) (*mcp.Cal
 	if runErr != nil {
 		entry.Error = runErr.Error()
 	}
-	sshAudit.record(entry)
+	recordSSH(ctx, entry)
 
 	if runErr != nil {
 		msg := runErr.Error()
 		if res.started() {
 			msg += "\n\n" + res.render(false)
+			res.recordTruncation(ctx)
 		}
 		return mcp.NewToolResultError(msg), nil
 	}
+	res.recordTruncation(ctx)
 	return mcp.NewToolResultText(res.render(true)), nil
 }
 
@@ -559,7 +573,7 @@ func (s *SSH) newSession(ctx context.Context) (*ssh.Client, *ssh.Session, error)
 	if !sshclient.IsTransportError(err) {
 		return nil, nil, fmt.Errorf("open session: %w (the server refused another session; sshd MaxSessions?)", err)
 	}
-	log.Printf("[ssh] %s: new session failed (%v), reconnecting", s.name, err)
+	sshLog.WarnContext(ctx, "new session failed, reconnecting", "connection", s.name, logging.Err(err))
 	client, err = s.client.Reconnect(ctx, client)
 	if err != nil {
 		return nil, nil, err
@@ -661,7 +675,7 @@ func (s *SSH) abort(sess *ssh.Session, client *ssh.Client, waitErr <-chan error)
 		return err
 	case <-time.After(sshKillGrace):
 	}
-	log.Printf("[ssh] %s: peer did not acknowledge the session close, dropping the connection", s.name)
+	sshLog.Warn("peer did not acknowledge the session close, dropping the connection", "connection", s.name)
 	s.client.Invalidate(client)
 	return <-waitErr
 }
@@ -718,6 +732,17 @@ func (r *execResult) render(complete bool) string {
 		}
 	}
 	return b.String()
+}
+
+// recordTruncation reports to the record of the call what render tells the
+// agent: that stdout or stderr is shown up to its inline limit only.
+func (r *execResult) recordTruncation(ctx context.Context) {
+	if r.outPath == "" && r.stdout.total > 0 && r.stdout.truncated() {
+		telemetry.Truncated(ctx, fmt.Sprintf("stdout at %d KB", sshStdoutInlineMax/1024))
+	}
+	if r.stderr.total > 0 && r.stderr.truncated() {
+		telemetry.Truncated(ctx, fmt.Sprintf("stderr at %d KB", sshStderrInlineMax/1024))
+	}
 }
 
 // printable makes captured bytes safe to inline: invalid UTF-8 is replaced,

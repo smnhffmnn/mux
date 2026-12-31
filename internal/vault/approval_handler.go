@@ -2,9 +2,10 @@ package vault
 
 import (
 	"html/template"
-	"log"
 	"net/http"
 	"strings"
+
+	"github.com/smnhffmnn/mux/internal/logging"
 )
 
 // RegisterApprovalHandlers mounts approval-related HTTP endpoints.
@@ -136,7 +137,7 @@ func handleApprovePage() http.HandlerFunc {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'")
 		if err := tmpl.Execute(w, nil); err != nil {
-			log.Printf("[vault] approval page template error: %v", err)
+			logger.Warn("approval page could not be rendered", logging.Err(err))
 		}
 	}
 }

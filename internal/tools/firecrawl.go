@@ -18,6 +18,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 const firecrawlMaxBody = 512 * 1024 // 512 KB
@@ -99,7 +100,7 @@ func NewFirecrawl(conn config.Connection, dialer Dialer) (*Firecrawl, error) {
 
 	return &Firecrawl{
 		client: &http.Client{
-			Transport: transport,
+			Transport: telemetry.Transport(transport),
 			Timeout:   120 * time.Second,
 		},
 		baseURL: baseURL,
@@ -119,6 +120,7 @@ func (f *Firecrawl) Tools() []ToolDef {
 				mcp.WithNumber("maxAge", mcp.Description("Accept a cached copy of the page that is at most this many milliseconds old (faster; at most 7 days). Default: 0 — always scrape the page afresh")),
 			),
 			Handler: f.handleScrape,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("search",
@@ -127,6 +129,7 @@ func (f *Firecrawl) Tools() []ToolDef {
 				mcp.WithNumber("limit", mcp.Description("Maximum number of results (default: 5)")),
 			),
 			Handler: f.handleSearch,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("crawl",
@@ -136,6 +139,7 @@ func (f *Firecrawl) Tools() []ToolDef {
 				mcp.WithNumber("maxDepth", mcp.Description("Only crawl pages at most this many path segments below the starting URL (start https://example.com/docs, maxDepth 1: /docs/a, not /docs/a/b). A whole number from 1 to 100. Default: no depth limit")),
 			),
 			Handler: f.handleCrawl,
+			Access:  AccessWrite, // starts a job that keeps running after the call
 		},
 		{
 			Tool: mcp.NewTool("crawl_status",
@@ -143,6 +147,7 @@ func (f *Firecrawl) Tools() []ToolDef {
 				mcp.WithString("id", mcp.Required(), mcp.Description("Crawl job ID returned by the crawl tool")),
 			),
 			Handler: f.handleCrawlStatus,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("map",
@@ -150,12 +155,14 @@ func (f *Firecrawl) Tools() []ToolDef {
 				mcp.WithString("url", mcp.Required(), mcp.Description("Starting URL to map")),
 			),
 			Handler: f.handleMap,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("usage",
 				mcp.WithDescription("Show Firecrawl credit usage for the current billing period."),
 			),
 			Handler: f.handleUsage,
+			Access:  AccessRead,
 		},
 	}
 }

@@ -22,6 +22,7 @@ func (mg *MicrosoftGraph) calendarTools() []ToolDef {
 				mcp.WithNumber("top", mcp.Description("Max events (default 100, max 250)")),
 			),
 			Handler: mg.handleCalCalendarView,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("cal_get_event",
@@ -29,6 +30,7 @@ func (mg *MicrosoftGraph) calendarTools() []ToolDef {
 				mcp.WithString("event_id", mcp.Required(), mcp.Description("Event ID")),
 			),
 			Handler: mg.handleCalGetEvent,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("cal_create_event",
@@ -44,6 +46,7 @@ func (mg *MicrosoftGraph) calendarTools() []ToolDef {
 				mcp.WithBoolean("all_day", mcp.Description("All-day event (default: false). If true, start/end must be midnight in the same time zone.")),
 			),
 			Handler: mg.handleCalCreateEvent,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("cal_update_event",
@@ -58,6 +61,7 @@ func (mg *MicrosoftGraph) calendarTools() []ToolDef {
 				mcp.WithString("attendees", mcp.Description("Comma-separated attendee emails — replaces the existing list")),
 			),
 			Handler: mg.handleCalUpdateEvent,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("cal_delete_event",
@@ -65,6 +69,7 @@ func (mg *MicrosoftGraph) calendarTools() []ToolDef {
 				mcp.WithString("event_id", mcp.Required(), mcp.Description("Event ID")),
 			),
 			Handler: mg.handleCalDeleteEvent,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("cal_get_schedule",
@@ -76,6 +81,7 @@ func (mg *MicrosoftGraph) calendarTools() []ToolDef {
 				mcp.WithNumber("interval", mcp.Description("Slot length in minutes (default: 30, min: 5)")),
 			),
 			Handler: mg.handleCalGetSchedule,
+			Access:  AccessRead,
 		},
 	}
 }

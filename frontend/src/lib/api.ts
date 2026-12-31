@@ -21,6 +21,9 @@ import {
   GetDeviceAuthStatus as _GetDeviceAuthStatus,
   GetSetupDoc as _GetSetupDoc,
   OpenLogFolder as _OpenLogFolder,
+  GetActivity as _GetActivity,
+  GetActivityCall as _GetActivityCall,
+  GetLog as _GetLog,
 } from '../../bindings/github.com/smnhffmnn/mux/app.js'
 
 // Re-export types for convenience
@@ -232,3 +235,103 @@ export const StartDeviceAuth = _StartDeviceAuth as (name: string) => Promise<Dev
 export const GetDeviceAuthStatus = _GetDeviceAuthStatus as (name: string) => Promise<DeviceAuthStatus>
 export const GetSetupDoc = _GetSetupDoc as (typ: string) => Promise<string>
 export const OpenLogFolder = _OpenLogFolder as () => Promise<void>
+
+// Activity and log
+
+export interface ActivityQuery {
+  connection: string
+  errors: boolean
+  writes: boolean
+  limit: number
+}
+
+export interface ActivityCall {
+  id: string
+  time: string
+  tool: string
+  connection: string
+  connectionType: string
+  access: string
+  client: string
+  outcome: string
+  refusal: string
+  error: string
+  durationMs: number
+  running: boolean
+  arguments: string
+  upstreamErrors: number
+  origin: string
+  name: string
+}
+
+export interface ActivityPage {
+  running: ActivityCall[]
+  calls: ActivityCall[]
+  journalPath: string
+  export: string
+}
+
+export interface ActivityOperation {
+  kind: string
+  name: string
+  target: string
+  detail: string
+  error: string
+  refused: string
+  offsetMs: number
+  durationMs: number
+  status: number
+  hasExit: boolean
+  exitCode: number
+  bytes: number
+  stderrBytes: number
+  hasRows: boolean
+  rows: number
+  failed: boolean
+  unfinished: boolean
+}
+
+export interface LogAttr {
+  key: string
+  value: string
+}
+
+export interface LogLine {
+  time: string
+  level: string
+  component: string
+  message: string
+  attrs: LogAttr[]
+  call: string
+  pid: number
+  foreign: string
+}
+
+export interface ActivityDetail {
+  call: ActivityCall
+  argumentsJson: string
+  hasResult: boolean
+  resultBytes: number
+  resultTruncated: boolean
+  traceId: string
+  parentSpanId: string
+  session: string
+  pid: number
+  operations: ActivityOperation[]
+  operationsDropped: number
+  log: LogLine[]
+  // Why the call could not be read; everything else is empty then.
+  error: string
+  // Why its log records could not be read.
+  logError: string
+}
+
+export interface LogQuery {
+  level: string
+  component: string
+  limit: number
+}
+
+export const GetActivity = _GetActivity as (q: ActivityQuery) => Promise<ActivityPage>
+export const GetActivityCall = _GetActivityCall as (id: string) => Promise<ActivityDetail | null>
+export const GetLog = _GetLog as (q: LogQuery) => Promise<LogLine[]>

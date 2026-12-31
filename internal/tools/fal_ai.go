@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 const falAIMaxBody = 1024 * 1024 // 1 MB
@@ -55,7 +57,7 @@ func NewFalAI(conn config.Connection, dialer Dialer) (*FalAI, error) {
 
 	return &FalAI{
 		client: &http.Client{
-			Transport: transport,
+			Transport: telemetry.Transport(transport),
 			Timeout:   120 * time.Second,
 		},
 		baseURL: baseURL,
@@ -73,6 +75,7 @@ func (f *FalAI) Tools() []ToolDef {
 				mcp.WithString("input", mcp.Required(), mcp.Description("JSON string with model input parameters")),
 			),
 			Handler: f.handleSubmit,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("status",
@@ -80,6 +83,7 @@ func (f *FalAI) Tools() []ToolDef {
 				mcp.WithString("status_url", mcp.Required(), mcp.Description("The status_url from the submit response")),
 			),
 			Handler: f.handleStatus,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("result",
@@ -87,6 +91,7 @@ func (f *FalAI) Tools() []ToolDef {
 				mcp.WithString("response_url", mcp.Required(), mcp.Description("The response_url from the submit response")),
 			),
 			Handler: f.handleResult,
+			Access:  AccessRead,
 		},
 	}
 }
@@ -145,14 +150,23 @@ func (f *FalAI) validateQueueURL(fullURL string) error {
 		return fmt.Errorf("configured fal.ai baseURL is invalid or empty")
 	}
 	if !strings.EqualFold(u.Hostname(), base.Hostname()) {
-		return fmt.Errorf("URL host %q does not match configured fal.ai host %q", u.Host, base.Host)
+		return falForeignHost{fmt.Errorf("URL host %q does not match configured fal.ai host %q", u.Host, base.Host)}
 	}
 	return nil
 }
 
+// falForeignHost is validateQueueURL's error for a URL on another host than
+// the connection's. Unlike its other errors it is a rule of the connection —
+// the API key goes to the configured host and nowhere else — and the call is
+// recorded as refused for it.
+type falForeignHost struct{ error }
+
 // doFullURL performs an HTTP request with Key auth against an absolute URL.
 func (f *FalAI) doFullURL(ctx context.Context, method, fullURL string) ([]byte, int, error) {
 	if err := f.validateQueueURL(fullURL); err != nil {
+		if errors.As(err, &falForeignHost{}) {
+			telemetry.MarkRefused(ctx, telemetry.RefusedPolicy, err.Error())
+		}
 		return nil, 0, err
 	}
 

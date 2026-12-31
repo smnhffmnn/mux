@@ -28,13 +28,13 @@ const nylasSentMeansDone = "sent=true means Nylas accepted the message — never
 // application mode they take the mailbox like every mail tool.
 func (n *Nylas) sendTools() []ToolDef {
 	return []ToolDef{
-		n.mailTool("send_draft", n.handleSendDraft,
+		n.mailTool("send_draft", AccessWrite, n.handleSendDraft,
 			mcp.WithDescription("Send a draft. The email goes out immediately and cannot be recalled; Nylas removes the draft and files the message in Sent. "+nylasSentMeansDone),
 			mcp.WithString("draft_id", mcp.Required(), mcp.Description("Draft ID as returned by create_reply_draft or create_forward_draft")),
 			mcp.WithDestructiveHintAnnotation(true),
 			mcp.WithOpenWorldHintAnnotation(true),
 		),
-		n.mailTool("reply_send", n.handleReplySend,
+		n.mailTool("reply_send", AccessWrite, n.handleReplySend,
 			mcp.WithDescription("Reply to a message of a conversation and send the reply immediately — no draft, cannot be recalled. The reply goes to that message's Reply-To (its sender when it has none) and is threaded on it. "+nylasSentMeansDone),
 			mcp.WithString("conversation_id", mcp.Required(), mcp.Description("Conversation ID")),
 			mcp.WithString("message_id", mcp.Required(), mcp.Description(nylasMessageIDDescription)),
@@ -42,7 +42,7 @@ func (n *Nylas) sendTools() []ToolDef {
 			mcp.WithBoolean("reply_all", mcp.Description("Also address everyone else on the message's To and Cc, except this account (default: false)")),
 			mcp.WithOpenWorldHintAnnotation(true),
 		),
-		n.mailTool("forward_send", n.handleForwardSend,
+		n.mailTool("forward_send", AccessWrite, n.handleForwardSend,
 			mcp.WithDescription("Forward a message of a conversation and send it immediately — no draft, cannot be recalled. The message's attachments (up to 3 MB in total) are downloaded and attached unless include_attachments is false. "+nylasSentMeansDone),
 			mcp.WithString("conversation_id", mcp.Required(), mcp.Description("Conversation ID")),
 			mcp.WithString("message_id", mcp.Required(), mcp.Description(nylasMessageIDDescription)),

@@ -29,9 +29,9 @@ func (y *YouTrackREST) Tools() []ToolDef {
 		{
 			Tool: mcp.NewTool("me",
 				mcp.WithDescription("Who the connection acts as: login, name, email and the profile time zone that all timestamps are rendered in. Also reports whether the connection is read-only."),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: y.handleMe,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("search_issues",
@@ -41,9 +41,9 @@ func (y *YouTrackREST) Tools() []ToolDef {
 				mcp.WithNumber("top", mcp.Description("Issues per call (default 50, max 200)")),
 				mcp.WithNumber("skip", mcp.Description("Issues to skip for paging (default 0)")),
 				mcp.WithBoolean("include_description", mcp.Description("Include each issue's description (default false — descriptions are long)")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: y.handleSearchIssues,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("get_issue",
@@ -51,9 +51,9 @@ func (y *YouTrackREST) Tools() []ToolDef {
 				mcp.WithString("issue", mcp.Required(), mcp.Description("Readable issue ID, e.g. PROJ-123")),
 				mcp.WithBoolean("include_comments", mcp.Description("Include all comments (default true)")),
 				mcp.WithBoolean("include_description", mcp.Description("Include the description (default true)")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: y.handleGetIssue,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("get_comments",
@@ -61,9 +61,9 @@ func (y *YouTrackREST) Tools() []ToolDef {
 				mcp.WithString("issue", mcp.Required(), mcp.Description("Readable issue ID")),
 				mcp.WithNumber("top", mcp.Description("Comments per page (optional; default is the whole thread)")),
 				mcp.WithNumber("skip", mcp.Description("Comments to skip (optional)")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: y.handleGetComments,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("get_activities",
@@ -78,9 +78,9 @@ func (y *YouTrackREST) Tools() []ToolDef {
 				mcp.WithBoolean("newest_first", mcp.Description("Newest first (default: oldest first)")),
 				mcp.WithNumber("top", mcp.Description("Entries per call (default 100, max 500)")),
 				mcp.WithNumber("skip", mcp.Description("Entries to skip for paging")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: y.handleGetActivities,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("get_attachment",
@@ -89,65 +89,65 @@ func (y *YouTrackREST) Tools() []ToolDef {
 				mcp.WithString("issue", mcp.Required(), mcp.Description("Readable issue ID")),
 				mcp.WithString("attachment", mcp.Required(), mcp.Description("Attachment id or file name as listed by get_issue")),
 				mcp.WithString("output_file", mcp.Description("Save to this absolute path instead of returning the content (supports ~)")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: y.handleGetAttachment,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("list_projects",
 				mcp.WithDescription("Projects the token can see: id, short name (the issue prefix), name, leader."),
 				mcp.WithBoolean("include_archived", mcp.Description("Include archived projects (default false)")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: y.handleListProjects,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("get_project",
 				mcp.WithDescription("One project with its custom fields: name, type, whether a value is required, and the allowed values (enum, state — resolved states listed separately — version, …). Consult it before writing fields."),
 				mcp.WithString("project", mcp.Required(), mcp.Description("Project short name (e.g. P) or id")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: y.handleGetProject,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("find_users",
 				mcp.WithDescription("Search users by login, name or email fragment. Returns id, login, name, email and whether the account is banned. Field values take the login."),
 				mcp.WithString("query", mcp.Required(), mcp.Description("Login, name or email fragment")),
 				mcp.WithNumber("top", mcp.Description("Max results (default 20)")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: y.handleFindUsers,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("list_link_types",
 				mcp.WithDescription("Issue link types with the relation phrases link_issues accepts (e.g. \"parent for\" / \"subtask of\", \"depends on\" / \"is required for\", \"relates to\")."),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: y.handleListLinkTypes,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("list_boards",
 				mcp.WithDescription("Agile boards: id, name, projects, current sprint."),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: y.handleListBoards,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("get_current_sprint",
 				mcp.WithDescription("The current sprint of an agile board: name, start, finish (ISO 8601), goal."),
 				mcp.WithString("board", mcp.Required(), mcp.Description("Board id (e.g. 97-63) or name")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: y.handleGetCurrentSprint,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("list_sprints",
 				mcp.WithDescription("Sprints of an agile board, newest first, with start and finish as ISO 8601."),
 				mcp.WithString("board", mcp.Required(), mcp.Description("Board id (e.g. 97-63) or name")),
 				mcp.WithNumber("top", mcp.Description("Max sprints (default 50)")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: y.handleListSprints,
+			Access:  AccessRead,
 		},
 	}
 
@@ -167,6 +167,7 @@ func (y *YouTrackREST) Tools() []ToolDef {
 				mcp.WithObject("fields", mcp.Description("Custom field values by name, e.g. {\"Priority\": \"High\", \"Assignee\": \"jane.doe\", \"Due date\": \"2026-10-15\"}"), mcp.AdditionalProperties(true)),
 			),
 			Handler: y.handleCreateIssue,
+			Access:  AccessWrite,
 		},
 		ToolDef{
 			Tool: mcp.NewTool("update_issue",
@@ -177,6 +178,7 @@ func (y *YouTrackREST) Tools() []ToolDef {
 				mcp.WithObject("fields", mcp.Description("Custom field values by name, e.g. {\"State\": \"In Progress\", \"Assignee\": \"jane.doe\", \"Spent time\": \"1h 30m\", \"Due date\": null}"), mcp.AdditionalProperties(true)),
 			),
 			Handler: y.handleUpdateIssue,
+			Access:  AccessWrite,
 		},
 		ToolDef{
 			Tool: mcp.NewTool("add_comment",
@@ -187,6 +189,7 @@ func (y *YouTrackREST) Tools() []ToolDef {
 				mcp.WithArray("visibility_users", mcp.Description("User logins allowed to see the comment"), mcp.WithStringItems()),
 			),
 			Handler: y.handleAddComment,
+			Access:  AccessWrite,
 		},
 		ToolDef{
 			Tool: mcp.NewTool("update_comment",
@@ -199,6 +202,7 @@ func (y *YouTrackREST) Tools() []ToolDef {
 				mcp.WithArray("visibility_users", mcp.Description("User logins allowed to see the comment"), mcp.WithStringItems()),
 			),
 			Handler: y.handleUpdateComment,
+			Access:  AccessWrite,
 		},
 		ToolDef{
 			Tool: mcp.NewTool("delete_comment",
@@ -209,6 +213,7 @@ func (y *YouTrackREST) Tools() []ToolDef {
 				mcp.WithDestructiveHintAnnotation(true),
 			),
 			Handler: y.handleDeleteComment,
+			Access:  AccessWrite,
 		},
 		ToolDef{
 			Tool: mcp.NewTool("attach",
@@ -218,6 +223,7 @@ func (y *YouTrackREST) Tools() []ToolDef {
 				mcp.WithArray("file_paths", mcp.Required(), mcp.Description("The files to upload: blob:<id> entries of blobs uploaded to mux with a name (POST /blob?name=<file name>), or absolute paths where you and mux share a disk (supports ~). Blobs are deleted once the upload succeeded."), mcp.WithStringItems()),
 			),
 			Handler: y.handleAttach,
+			Access:  AccessWrite,
 		},
 		ToolDef{
 			Tool: mcp.NewTool("watch",
@@ -226,6 +232,7 @@ func (y *YouTrackREST) Tools() []ToolDef {
 				mcp.WithArray("users", mcp.Required(), mcp.Description("Logins to add as watchers"), mcp.WithStringItems()),
 			),
 			Handler: y.handleWatch,
+			Access:  AccessWrite,
 		},
 		ToolDef{
 			Tool: mcp.NewTool("link_issues",
@@ -235,6 +242,7 @@ func (y *YouTrackREST) Tools() []ToolDef {
 				mcp.WithString("target", mcp.Required(), mcp.Description("Readable ID of the other issue")),
 			),
 			Handler: y.handleLinkIssues,
+			Access:  AccessWrite,
 		},
 		ToolDef{
 			Tool: mcp.NewTool("log_work",
@@ -246,6 +254,7 @@ func (y *YouTrackREST) Tools() []ToolDef {
 				mcp.WithString("type", mcp.Description("Work item type by name (project-specific, e.g. Development)")),
 			),
 			Handler: y.handleLogWork,
+			Access:  AccessWrite,
 		},
 		ToolDef{
 			Tool: mcp.NewTool("run_command",
@@ -261,6 +270,7 @@ func (y *YouTrackREST) Tools() []ToolDef {
 				mcp.WithDestructiveHintAnnotation(true),
 			),
 			Handler: y.handleRunCommand,
+			Access:  AccessWrite,
 		},
 		ToolDef{
 			Tool: mcp.NewTool("admin_get",
@@ -268,9 +278,9 @@ func (y *YouTrackREST) Tools() []ToolDef {
 					"Pass fields= yourself; the JSON comes back as is. Paths must be normalized (no . or .. segments); the issue subtree /api/admin/projects/{id}/issues is refused — issues have their own tools. Reach: a project's workflow *usage* (/admin/projects/{id}/workflows) is not the workflow itself; a project's custom field is an instance of a global field prototype with its own bundle per project; a project role is not a global role."),
 				mcp.WithString("path", mcp.Required(), mcp.Description("Path starting with /api/admin/ or /hub/api/rest/, including the query string")),
 				mcp.WithString("output_file", mcp.Description("Save the response instead of returning it inline: \"blob\" for a blob you fetch from mux, or an absolute path (supports ~) where you and mux share a disk")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: y.handleAdminGet,
+			Access:  AccessRead,
 		},
 		ToolDef{
 			Tool: mcp.NewTool("admin_request",
@@ -283,6 +293,7 @@ func (y *YouTrackREST) Tools() []ToolDef {
 				mcp.WithDestructiveHintAnnotation(true),
 			),
 			Handler: y.handleAdminRequest,
+			Access:  AccessWrite,
 		},
 	)
 	return tools

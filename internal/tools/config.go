@@ -13,6 +13,7 @@ import (
 	"github.com/smnhffmnn/mux/internal/config"
 	"github.com/smnhffmnn/mux/internal/proxy"
 	"github.com/smnhffmnn/mux/internal/sshclient"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // ToolReloader triggers hot-reload of MCP tools when connections change.
@@ -57,6 +58,7 @@ func (ct *ConfigTools) typeListTool() ToolDef {
 			mcp.WithDescription("List all available connection types with their required fields."),
 		),
 		Handler: ct.handleTypeList,
+		Access:  AccessRead,
 	}
 }
 
@@ -66,6 +68,7 @@ func (ct *ConfigTools) connectionListTool() ToolDef {
 			mcp.WithDescription("List all mux connections and tunnels. Shows type, source, and whether secrets are set — never the secret values themselves."),
 		),
 		Handler: ct.handleConnectionList,
+		Access:  AccessRead,
 	}
 }
 
@@ -180,6 +183,7 @@ func (ct *ConfigTools) connectionAddTool() ToolDef {
 			),
 		),
 		Handler: ct.handleConnectionAdd,
+		Access:  AccessWrite,
 	}
 }
 
@@ -192,6 +196,7 @@ func (ct *ConfigTools) connectionDeleteTool() ToolDef {
 			),
 		),
 		Handler: ct.handleConnectionDelete,
+		Access:  AccessWrite,
 	}
 }
 
@@ -239,6 +244,7 @@ func (ct *ConfigTools) tunnelAddTool() ToolDef {
 			),
 		),
 		Handler: ct.handleTunnelAdd,
+		Access:  AccessWrite,
 	}
 }
 
@@ -251,6 +257,7 @@ func (ct *ConfigTools) tunnelDeleteTool() ToolDef {
 			),
 		),
 		Handler: ct.handleTunnelDelete,
+		Access:  AccessWrite,
 	}
 }
 
@@ -259,13 +266,15 @@ func (ct *ConfigTools) secretSetTool() ToolDef {
 		Tool: mcp.NewTool("secret_set",
 			mcp.WithDescription("Store a secret securely (OS keychain with file fallback). Write-only — the value can never be read back. A token its connection cannot use is refused and not stored. Use '{connection-name}-token' for API keys, '{connection-name}-password' for database passwords, '{connection-name}-private-key' (and '-private-key-passphrase') for ssh connections, 'tunnel-{name}-private-key' (and '-private-key-passphrase') for tunnels."),
 			mcp.WithString("key", mcp.Required(),
-				mcp.Description("Keychain key, e.g. 'my-firecrawl-token', 'production-password', 'web01-private-key', 'provisioning-token'."),
+				mcp.Description("Keychain key, e.g. 'my-firecrawl-token', 'production-password', 'web01-private-key', 'provisioning-token', 'telemetry-headers' (the headers of the OpenTelemetry collector, as name=value pairs)."),
 			),
 			mcp.WithString("value", mcp.Required(),
 				mcp.Description("Secret value to store."),
 			),
 		),
 		Handler: ct.handleSecretSet,
+		Access:  AccessWrite,
+		Secret:  []string{"value"},
 	}
 }
 
@@ -278,6 +287,7 @@ func (ct *ConfigTools) secretCheckTool() ToolDef {
 			),
 		),
 		Handler: ct.handleSecretCheck,
+		Access:  AccessRead,
 	}
 }
 
@@ -293,6 +303,7 @@ func (ct *ConfigTools) provisioningSetTool() ToolDef {
 			),
 		),
 		Handler: ct.handleProvisioningSet,
+		Access:  AccessWrite,
 	}
 }
 
@@ -762,7 +773,7 @@ func (ct *ConfigTools) handleConnectionAdd(_ context.Context, req mcp.CallToolRe
 	return mcp.NewToolResultText(msg), nil
 }
 
-func (ct *ConfigTools) handleConnectionDelete(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func (ct *ConfigTools) handleConnectionDelete(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	name, err := req.RequireString("name")
 	if err != nil {
 		return mcp.NewToolResultError("missing required parameter: name"), nil
@@ -770,7 +781,7 @@ func (ct *ConfigTools) handleConnectionDelete(_ context.Context, req mcp.CallToo
 	// Before anything changes: a connection deleted while its secrets
 	// cannot be would leave them for the next connection of that name.
 	if err := config.ConnectionSecretsDeletable(); err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("connection %q not deleted: %v", name, err)), nil
+		return telemetry.Refuse(ctx, telemetry.RefusedLocked, fmt.Sprintf("connection %q not deleted: %v", name, err)), nil
 	}
 
 	found := false
@@ -779,7 +790,7 @@ func (ct *ConfigTools) handleConnectionDelete(_ context.Context, req mcp.CallToo
 	for _, c := range ct.cfg.Connections {
 		if c.Name == name {
 			if c.Source == config.SourceProvisioning {
-				return mcp.NewToolResultError(fmt.Sprintf("connection %q is provisioned and cannot be deleted", name)), nil
+				return telemetry.Refuse(ctx, telemetry.RefusedProtected, fmt.Sprintf("connection %q is provisioned and cannot be deleted", name)), nil
 			}
 			found = true
 			deleted = c
@@ -881,7 +892,7 @@ func (ct *ConfigTools) handleTunnelAdd(_ context.Context, req mcp.CallToolReques
 	return mcp.NewToolResultText(hint), nil
 }
 
-func (ct *ConfigTools) handleTunnelDelete(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func (ct *ConfigTools) handleTunnelDelete(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	name, err := req.RequireString("name")
 	if err != nil {
 		return mcp.NewToolResultError("missing required parameter: name"), nil
@@ -892,7 +903,7 @@ func (ct *ConfigTools) handleTunnelDelete(_ context.Context, req mcp.CallToolReq
 	for _, t := range ct.cfg.Tunnels {
 		if t.Name == name {
 			if t.Source == config.SourceProvisioning {
-				return mcp.NewToolResultError(fmt.Sprintf("tunnel %q is provisioned and cannot be deleted", name)), nil
+				return telemetry.Refuse(ctx, telemetry.RefusedProtected, fmt.Sprintf("tunnel %q is provisioned and cannot be deleted", name)), nil
 			}
 			found = true
 			continue
@@ -941,7 +952,7 @@ func (ct *ConfigTools) handleSecretSet(_ context.Context, req mcp.CallToolReques
 	}
 
 	if !config.ValidSecretKey(key) {
-		return mcp.NewToolResultError("invalid key: must match '{name}-password', '{name}-token', '{name}-private-key', '{name}-private-key-passphrase', '{name}-api-context' (bunq, written by mux), 'provisioning-token', 'tunnel-{name}-private-key', 'tunnel-{name}-private-key-passphrase', or 'tunnel-{name}-preshared-key'"), nil
+		return mcp.NewToolResultError("invalid key: must match '{name}-password', '{name}-token', '{name}-private-key', '{name}-private-key-passphrase', '{name}-api-context' (bunq, written by mux), 'provisioning-token', 'telemetry-headers', 'tunnel-{name}-private-key', 'tunnel-{name}-private-key-passphrase', or 'tunnel-{name}-preshared-key'"), nil
 	}
 
 	if err := ct.checkToken(key, value); err != nil {

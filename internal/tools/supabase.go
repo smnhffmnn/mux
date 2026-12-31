@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -20,6 +19,8 @@ import (
 
 	"github.com/smnhffmnn/mux/internal/blob"
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // The supabase connection type puts one Supabase project behind the
@@ -66,6 +67,8 @@ function_deploy uploads a function from a checkout: pass the project root (the d
 secrets_list never returns values. secrets_set reads them from an env_file (preferred — a dotenv file uploaded as a blob, blob:<id>, or a path on this machine) or from the call; names must not start with SUPABASE_.
 sql_query runs SQL on the project's Postgres through the API; on a read-only connection only the read-only endpoint is used. logs queries the unified log stream (ClickHouse SQL) for a window of at most 24 hours — the default is the last hour of function_logs; filter by function slug.
 Write tools are absent on read-only connections.`
+
+var supabaseLog = logging.For("supabase")
 
 // Supabase wraps one project of the Supabase Management API as MCP tools.
 type Supabase struct {
@@ -129,8 +132,8 @@ func NewSupabase(conn config.Connection, dialer Dialer) (*Supabase, error) {
 		// A redirect to another host would replay the request body — secret
 		// values, a function's source — there. The API has no reason to
 		// redirect at all; refuse anything off-host.
-		client:     &http.Client{Transport: transport, Timeout: sbRequestTimeout, CheckRedirect: checkRedirect},
-		longClient: &http.Client{Transport: longTransport, Timeout: uploadTimeout, CheckRedirect: checkRedirect},
+		client:     &http.Client{Transport: telemetry.Transport(transport), Timeout: sbRequestTimeout, CheckRedirect: checkRedirect},
+		longClient: &http.Client{Transport: telemetry.Transport(longTransport), Timeout: uploadTimeout, CheckRedirect: checkRedirect},
 		now:        time.Now,
 		sleep:      sbSleep,
 	}, nil
@@ -368,7 +371,7 @@ func (s *Supabase) callHeaders(ctx context.Context, key string, pathParams map[s
 		delay := sbRetryDelay(resp.Header.Get("Retry-After"), attempt)
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
-		log.Printf("[supabase] %s: rate limited on %s %s, retrying in %s (try %d of %d)", s.name, ep.Method, path, delay, attempt, sbRetryAttempts)
+		supabaseLog.WarnContext(ctx, "rate limited, retrying", "connection", s.name, "method", ep.Method, "path", path, "status", resp.StatusCode, "delay", delay, "attempt", attempt, "max_attempts", sbRetryAttempts)
 		if err := s.sleep(ctx, delay); err != nil {
 			return nil, err
 		}
@@ -689,7 +692,7 @@ func (s *Supabase) handleSecretsSet(ctx context.Context, req mcp.CallToolRequest
 			parsed, skip, err = sbReadEnvFile(envFile)
 		}
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return sbPathError(ctx, err), nil
 		}
 		skipped = skip
 		for k, v := range parsed {
@@ -722,7 +725,7 @@ func (s *Supabase) handleSecretsSet(ctx context.Context, req mcp.CallToolRequest
 	names := make([]string, 0, len(secrets))
 	for name := range secrets {
 		if err := sbValidSecretName(name); err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return sbSecretNameError(ctx, err), nil
 		}
 		names = append(names, name)
 	}
@@ -759,7 +762,7 @@ func (s *Supabase) handleSecretsDelete(ctx context.Context, req mcp.CallToolRequ
 	}
 	for _, name := range names {
 		if err := sbValidSecretName(name); err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return sbSecretNameError(ctx, err), nil
 		}
 	}
 	if _, err := s.callJSON(ctx, "secrets.delete", nil, nil, names, nil); err != nil {
@@ -778,7 +781,7 @@ func sbValidSecretName(name string) error {
 		return fmt.Errorf("secret name %q is longer than 256 characters", name[:20]+"…")
 	}
 	if strings.HasPrefix(name, "SUPABASE_") {
-		return fmt.Errorf("secret name %q: names starting with SUPABASE_ are reserved by Supabase", name)
+		return &sbReservedSecretName{name: name}
 	}
 	for i, r := range name {
 		switch {
@@ -789,6 +792,26 @@ func sbValidSecretName(name string) error {
 		}
 	}
 	return nil
+}
+
+// sbReservedSecretName is the error for a secret name in Supabase's own
+// namespace. It is a type so that a handler can tell this refusal — the name
+// is protected — from a name that is merely malformed.
+type sbReservedSecretName struct{ name string }
+
+func (e *sbReservedSecretName) Error() string {
+	return fmt.Sprintf("secret name %q: names starting with SUPABASE_ are reserved by Supabase", e.name)
+}
+
+// sbSecretNameError is the tool result for a secret name sbValidSecretName
+// did not take: a reserved name is recorded as a refusal, anything else is
+// an invalid argument.
+func sbSecretNameError(ctx context.Context, err error) *mcp.CallToolResult {
+	var reserved *sbReservedSecretName
+	if errors.As(err, &reserved) {
+		return telemetry.Refuse(ctx, telemetry.RefusedProtected, err.Error())
+	}
+	return mcp.NewToolResultError(err.Error())
 }
 
 // --- SQL ---
@@ -812,7 +835,7 @@ func (s *Supabase) handleSQLQuery(ctx context.Context, req mcp.CallToolRequest) 
 	readOnly := s.readOnly
 	if _, ok := req.GetArguments()["read_only"]; ok {
 		if s.readOnly && !req.GetBool("read_only", true) {
-			return mcp.NewToolResultError("this connection is read-only: read_only=false is not available"), nil
+			return telemetry.Refuse(ctx, telemetry.RefusedReadOnly, "this connection is read-only: read_only=false is not available"), nil
 		}
 		readOnly = readOnly || req.GetBool("read_only", false)
 	}
@@ -825,6 +848,7 @@ func (s *Supabase) handleSQLQuery(ctx context.Context, req mcp.CallToolRequest) 
 		// The read-only endpoint runs as supabase_read_only_user — a
 		// transaction-level guarantee, not a check of the statement text.
 		key = "query.readonly"
+		telemetry.SetAccess(ctx, AccessRead)
 	}
 	var raw json.RawMessage
 	if _, err := s.callJSON(ctx, key, nil, nil, body, &raw); err != nil {
@@ -974,7 +998,7 @@ func (s *Supabase) handleLogs(ctx context.Context, req mcp.CallToolRequest) (*mc
 	}
 	if raw.Error != nil {
 		msg, _ := json.Marshal(raw.Error)
-		return mcp.NewToolResultError(fmt.Sprintf("logs query refused: %s (SQL was: %s)", string(msg), sql)), nil
+		return mcp.NewToolResultError(fmt.Sprintf("logs query refused: %s\nSQL was: %s", string(msg), sql)), nil
 	}
 	// Function and edge-request rows carry the function's id; rows of the
 	// unified table name the timestamp in microseconds since the epoch.

@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- **Go 1.25+** (version from `go.mod`)
+- **Go 1.26+** (version from `go.mod`)
 - **CGO** (required for macOS and Windows desktop builds with system tray/GUI)
 
 ## Build Variants

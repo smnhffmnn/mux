@@ -112,11 +112,11 @@ Redirects are **not followed** -- a 3xx response is treated as an authentication
 | 200 | Parse JSON, merge into config |
 | 301-399 | Treat as auth error ("token is likely expired or invalid") |
 | 401, 403 | Auth error ("check your token") |
-| Other 4xx/5xx | Log error with status code and response body (up to 1 MB) |
+| Other 4xx/5xx | Log error with status code and the `error` field of the response body |
 | Timeout (>15s) | Log error, continue with local config |
 | HTML body | Treat as auth error (common with SSO gateways intercepting requests) |
 
-On any error during startup, mux logs a warning and continues with local config only. On error during a UI sync, mux returns HTTP 502 to the UI.
+On any error during startup, mux logs an error (`provisioning failed, continuing without its connections`) and continues with local config only. On error during a UI sync, mux returns HTTP 502 to the UI.
 
 ## JSON Schema
 

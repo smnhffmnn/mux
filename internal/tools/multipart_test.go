@@ -16,7 +16,9 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/smnhffmnn/mux/internal/activity"
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // uploadCapture is what a test server saw of one multipart request.
@@ -845,5 +847,58 @@ func TestHTTP_UploadIsNotCutOffByClientTimeout(t *testing.T) {
 	res = callRequest(t, h, map[string]any{"method": "POST", "path": "/upload", "body": `{"x":1}`})
 	if !res.IsError {
 		t.Error("a JSON request must still be bounded by the client timeout")
+	}
+}
+
+// The dedicated API connectors say what their tools do, their requests are
+// recorded, and they upload nothing from mux's state directory.
+func TestConnectors_AccessAndRecord(t *testing.T) {
+	state := useTestStateDir(t)
+	journal := filepath.Join(state, "activity.jsonl")
+	if err := os.WriteFile(journal, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv, _, calls := uploadServer(t, http.StatusOK, `{"ok":true}`)
+
+	openai, err := NewOpenAI(config.Connection{URL: srv.URL, Token: "k"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recraft, err := NewRecraft(config.Connection{URL: srv.URL, Token: "k"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ideogram, err := NewIdeogram(config.Connection{URL: srv.URL, Token: "k"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name  string
+		write string
+		tools []ToolDef
+	}{
+		{"openai", "request", openai.Tools()},
+		{"recraft", "post", recraft.Tools()},
+		{"ideogram", "post", ideogram.Tools()},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			requireAccess(t, c.tools, c.write)
+
+			res, rec := recordToolCall(t, toolNamed(t, c.tools, "get"), map[string]any{"path": "/v1/models"})
+			if res.IsError || rec.Access != activity.AccessRead {
+				t.Errorf("get: %q, access %q", resultText(t, res), rec.Access)
+			}
+			requireHTTPOperation(t, rec, http.MethodGet, http.StatusOK)
+
+			before := atomic.LoadInt32(calls)
+			res, rec = recordToolCall(t, toolNamed(t, c.tools, c.write), map[string]any{"method": "POST", "path": "/v1/files", "file_path": journal})
+			requireRefused(t, res, rec, telemetry.RefusedPath)
+			if rec.Access != activity.AccessWrite {
+				t.Errorf("%s: access %q", c.write, rec.Access)
+			}
+			if atomic.LoadInt32(calls) != before {
+				t.Error("the upload went out")
+			}
+		})
 	}
 }

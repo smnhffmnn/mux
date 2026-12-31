@@ -1,9 +1,18 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+
+	"github.com/smnhffmnn/mux/internal/activity"
+	"github.com/smnhffmnn/mux/internal/config"
 )
 
 func TestPickPageTarget_FirstPageWinsWithoutPattern(t *testing.T) {
@@ -218,5 +227,72 @@ func TestCDPEvaluateResult_MarshalShape(t *testing.T) {
 	}
 	if _, ok := roundtrip2["type"]; ok {
 		t.Errorf("failure: type should be absent, got %v", roundtrip2["type"])
+	}
+}
+
+// cdp_evaluate looks the session up and opens the CDP WebSocket through the
+// connection's client: both requests are in the record of the call, the
+// endpoint without the credential it carries, and the frames are not.
+func TestCDPEvaluate_UpgradeIsRecorded(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/cdp" {
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"id": "s1", "status": "active",
+				"wsEndpoint": "ws" + strings.TrimPrefix(srv.URL, "http") + "/cdp?token=session-credential",
+			})
+			return
+		}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Errorf("accept: %v", err)
+			return
+		}
+		defer conn.CloseNow()
+		for {
+			var msg cdpMessage
+			if wsjson.Read(context.Background(), conn, &msg) != nil {
+				return
+			}
+			answer := map[string]any{}
+			switch msg.Method {
+			case "Target.getTargets":
+				answer["targetInfos"] = []cdpTargetInfo{{TargetID: "t1", Type: "page", URL: "https://example.com/"}}
+			case "Target.attachToTarget":
+				answer["sessionId"] = "cdp-1"
+			case "Runtime.evaluate":
+				answer["result"] = map[string]any{"type": "string", "value": "Example Domain"}
+			}
+			if wsjson.Write(context.Background(), conn, map[string]any{"id": msg.ID, "result": answer}) != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+	h, err := NewHyperbrowser(config.Connection{URL: srv.URL, Token: "k"}, nil)
+	if err != nil {
+		t.Fatalf("NewHyperbrowser: %v", err)
+	}
+	defer h.closeCDPSession("s1")
+
+	res, rec := recordToolCall(t, toolNamed(t, h.Tools(), "cdp_evaluate"), map[string]any{
+		"session_id": "s1", "expression": "document.querySelector('#account').innerText",
+	})
+	if res.IsError || !strings.Contains(resultText(t, res), "Example Domain") {
+		t.Fatalf("cdp_evaluate: %s", resultText(t, res))
+	}
+	if rec.Access != activity.AccessWrite {
+		t.Errorf("access %q: a script in the page can do anything the page can", rec.Access)
+	}
+	requireHTTPOperation(t, rec, http.MethodGet, http.StatusOK)
+	upgrade := requireHTTPOperation(t, rec, http.MethodGet, http.StatusSwitchingProtocols)
+	if strings.Contains(upgrade.Detail, "session-credential") || !strings.Contains(upgrade.Detail, "/cdp?token=") {
+		t.Errorf("recorded endpoint = %q, want it without the credential", upgrade.Detail)
+	}
+	if len(rec.Operations) != 2 {
+		t.Errorf("operations = %+v, want the lookup and the upgrade", rec.Operations)
+	}
+	if strings.Contains(string(rec.Arguments), "account") {
+		t.Errorf("the expression was recorded: %s", rec.Arguments)
 	}
 }

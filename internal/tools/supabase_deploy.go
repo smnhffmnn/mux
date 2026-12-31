@@ -25,6 +25,7 @@ import (
 
 	"github.com/smnhffmnn/mux/internal/blob"
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // Deploying an Edge Function through the Management API: the request is
@@ -102,6 +103,46 @@ func (m *sbImportMap) isReference() bool {
 	return m != nil && len(m.Imports) == 0 && len(m.Scopes) == 0 && m.Reference != ""
 }
 
+// --- Refused paths ---
+
+// sbPathRefused marks an error as the refusal of a local path by rule: a
+// file outside the boundary an upload is confined to, a file that is not of
+// the kind mux reads, a path in mux's own state directory — as opposed to a
+// path that is merely wrong (not absolute, not found). The helpers that
+// check paths have no call to report to; the handler does it through
+// sbPathError.
+type sbPathRefused struct{ error }
+
+func (e sbPathRefused) Unwrap() error { return e.error }
+
+// sbPathError is the tool result for an error of the path handling: the
+// message as it is, and the call recorded as refused when the error is a
+// refusal by rule.
+func sbPathError(ctx context.Context, err error) *mcp.CallToolResult {
+	var refused sbPathRefused
+	if errors.As(err, &refused) {
+		return telemetry.Refuse(ctx, telemetry.RefusedPath, err.Error())
+	}
+	return mcp.NewToolResultError(err.Error())
+}
+
+// sbDirInOwnState reports whether a file in dir would lie in mux's own state
+// directory: dir is that directory, or lies in it.
+func sbDirInOwnState(dir string) bool {
+	return insideOwnFiles(filepath.Join(dir, "file"))
+}
+
+// sbRefuseOwnStateDir refuses a directory argument that names mux's own state
+// directory or one in it. A tree blob is unpacked under the store, which
+// lies there too — the callers ask for a path on this machine only.
+func sbRefuseOwnStateDir(argument, raw string) error {
+	clean := filepath.Clean(config.ExpandHome(raw))
+	if filepath.IsAbs(clean) && sbDirInOwnState(clean) {
+		return sbPathRefused{errOwnFiles(argument, clean)}
+	}
+	return nil
+}
+
 // --- Resolving the function ---
 
 // sbProjectRoot checks the path argument: absolute, a directory, with a
@@ -147,6 +188,11 @@ func sbProjectRootArg(raw string) (string, *blob.Info, error) {
 	if err != nil {
 		return "", nil, err
 	}
+	if info == nil {
+		if err := sbRefuseOwnStateDir("path", dir); err != nil {
+			return "", nil, err
+		}
+	}
 	root, err := sbProjectRoot(dir)
 	if err != nil && info != nil {
 		return "", nil, sbTreeError(err, dir, info)
@@ -165,10 +211,18 @@ func sbTreeError(err error, dir string, info *blob.Info) error {
 			hasSupabase = true
 		}
 	}
+	var rewritten error
 	if !hasSupabase {
-		return fmt.Errorf("%s — the archive has to hold supabase/ at its top level (tar -C <project root> -cz supabase | curl --data-binary @- '…/blob?tree=1'); its top level holds %v", msg, info.TopLevel)
+		rewritten = fmt.Errorf("%s — the archive has to hold supabase/ at its top level (tar -C <project root> -cz supabase | curl --data-binary @- '…/blob?tree=1'); its top level holds %v", msg, info.TopLevel)
+	} else {
+		rewritten = errors.New(msg)
 	}
-	return errors.New(msg)
+	// A refusal stays one under its new wording.
+	var refused sbPathRefused
+	if errors.As(err, &refused) {
+		return sbPathRefused{rewritten}
+	}
+	return rewritten
 }
 
 // sbGitRoot walks up from dir to the nearest directory with a .git entry.
@@ -556,6 +610,10 @@ type sbCollector struct {
 	sourceRoot   string   // import walk boundary (real path)
 	allowedRoots []string // import map and its targets may also live here
 	seen         map[string]bool
+	// guardState refuses files in mux's own state directory. It is set for
+	// a project root on this machine; a tree blob lies in the store, which
+	// is part of that directory, and cannot reach beyond itself.
+	guardState bool
 }
 
 func sbContained(root, candidate string) bool {
@@ -593,6 +651,9 @@ func (c *sbCollector) add(p string) error {
 	real := sbRealPath(p)
 	if c.seen[real] {
 		return nil
+	}
+	if c.guardState && insideOwnFiles(real) {
+		return sbPathRefused{errOwnFiles("path", real)}
 	}
 	fi, err := os.Stat(real)
 	if err != nil {
@@ -642,6 +703,9 @@ func (c *sbCollector) walkImports(m *sbImportMap, src string, allowedRoots []str
 		if !sbContainedInAny(allowedRoots, real) {
 			c.warn("skipping import path outside source root: %s", current)
 			continue
+		}
+		if c.guardState && insideOwnFiles(real) {
+			return sbPathRefused{errOwnFiles("path", real)}
 		}
 		fi, err := os.Stat(real)
 		if err != nil {
@@ -941,13 +1005,14 @@ func sbPlanDeployBounded(projectRoot, sourceRoot, slug, projectRef string, verif
 	// the checkout — a deno.json with "importMap": "../../../../" and a
 	// symlink to ~/.ssh/id_rsa would upload the key. mux keeps the boundary
 	// at the source root; a map outside it is refused instead.
-	c := &sbCollector{plan: plan, workdir: projectRoot, sourceRoot: realSource, allowedRoots: []string{realSource}, seen: map[string]bool{}}
+	c := &sbCollector{plan: plan, workdir: projectRoot, sourceRoot: realSource, allowedRoots: []string{realSource}, seen: map[string]bool{},
+		guardState: !sbDirInOwnState(projectRoot)}
 
 	var importMap *sbImportMap
 	if cfg.ImportMap != "" {
 		importMap, err = sbLoadImportMap(cfg.ImportMap, func(file string) error {
 			if !sbContained(realSource, sbRealPath(file)) {
-				return fmt.Errorf("refusing to upload import map outside the source root %s: %s", sourceRoot, file)
+				return sbPathRefused{fmt.Errorf("refusing to upload import map outside the source root %s: %s", sourceRoot, file)}
 			}
 			return c.add(file)
 		})
@@ -964,7 +1029,7 @@ func sbPlanDeployBounded(projectRoot, sourceRoot, slug, projectRef string, verif
 		}
 		for _, p := range matches {
 			if !sbContained(realSource, sbRealPath(p)) {
-				return nil, fmt.Errorf("refusing to upload asset outside source root: %s", p)
+				return nil, sbPathRefused{fmt.Errorf("refusing to upload asset outside source root: %s", p)}
 			}
 			if err := c.add(p); err != nil {
 				return nil, err
@@ -1070,7 +1135,7 @@ func (s *Supabase) handleFunctionDeploy(ctx context.Context, req mcp.CallToolReq
 	}
 	projectRoot, treeBlob, err := sbProjectRootArg(rawPath)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return sbPathError(ctx, err), nil
 	}
 	args := req.GetArguments()
 	var verifyOverride *bool
@@ -1089,6 +1154,10 @@ func (s *Supabase) handleFunctionDeploy(ctx context.Context, req mcp.CallToolReq
 			return mcp.NewToolResultError(fmt.Sprintf("dry_run must be a boolean, got %T", v)), nil
 		}
 		dryRun = b
+	}
+	if dryRun {
+		// A dry run computes the plan and deploys nothing.
+		telemetry.SetAccess(ctx, AccessRead)
 	}
 
 	// What is deployed now: its verify_jwt is kept when neither config.toml
@@ -1112,7 +1181,7 @@ func (s *Supabase) handleFunctionDeploy(ctx context.Context, req mcp.CallToolReq
 		plan, err = sbPlanDeploy(projectRoot, slug, s.projectRef, verifyOverride, remoteVerify)
 	}
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return sbPathError(ctx, err), nil
 	}
 
 	shownRoot, shownSource := projectRoot, plan.SourceRoot
@@ -1429,6 +1498,9 @@ func (s *Supabase) handleFunctionGet(ctx context.Context, req mcp.CallToolReques
 		if !filepath.IsAbs(outRoot) {
 			return mcp.NewToolResultError(fmt.Sprintf("output_dir must be an absolute path: %s", outputDir)), nil
 		}
+		if sbDirInOwnState(outRoot) {
+			return telemetry.Refuse(ctx, telemetry.RefusedPath, errOwnFiles("output_dir", outRoot).Error()), nil
+		}
 	}
 
 	fn, err := s.getFunction(ctx, slug)
@@ -1462,8 +1534,8 @@ func (s *Supabase) handleFunctionGet(ctx context.Context, req mcp.CallToolReques
 			result["blob"] = blobReference(info)
 		} else if outputDir != "" {
 			dest := filepath.Join(outRoot, slug+".eszip")
-			if err := sbWriteNew(dest, eszip); err != nil {
-				return mcp.NewToolResultError(err.Error()), nil
+			if err := sbWriteOutput(ctx, dest, eszip); err != nil {
+				return sbPathError(ctx, err), nil
 			}
 			result["written"] = []string{dest}
 		}
@@ -1504,14 +1576,21 @@ func (s *Supabase) handleFunctionGet(ctx context.Context, req mcp.CallToolReques
 		for _, f := range files {
 			rel := filepath.FromSlash(path.Clean("/" + f.Path))[1:]
 			if rel == "" {
-				return mcp.NewToolResultError(fmt.Sprintf("refusing to write a file named %q", f.Path)), nil
+				return telemetry.Refuse(ctx, telemetry.RefusedPath, fmt.Sprintf("refusing to write a file named %q", f.Path)), nil
 			}
 			dest := filepath.Join(outRoot, rel)
 			if !sbContained(outRoot, dest) {
-				return mcp.NewToolResultError(fmt.Sprintf("refusing to write %s outside %s", f.Path, outRoot)), nil
+				return telemetry.Refuse(ctx, telemetry.RefusedPath, fmt.Sprintf("refusing to write %s outside %s", f.Path, outRoot)), nil
 			}
-			if err := sbWriteNew(dest, f.content); err != nil {
-				return mcp.NewToolResultError(err.Error()), nil
+			if toBlob {
+				// The scratch directory of a tree blob: not a file a tool left
+				// on this machine.
+				err = sbWriteNew(dest, f.content)
+			} else {
+				err = sbWriteOutput(ctx, dest, f.content)
+			}
+			if err != nil {
+				return sbPathError(ctx, err), nil
 			}
 			written = append(written, dest)
 		}
@@ -1550,6 +1629,20 @@ func sbWriteNew(dest string, data []byte) error {
 	return f.Close()
 }
 
+// sbWriteOutput is sbWriteNew for a file under an output_dir the caller
+// named: a path in mux's own state directory is refused, and the file is
+// recorded once it is complete.
+func sbWriteOutput(ctx context.Context, dest string, data []byte) error {
+	if insideOwnFiles(dest) {
+		return sbPathRefused{errOwnFiles("output_dir", dest)}
+	}
+	if err := sbWriteNew(dest, data); err != nil {
+		return err
+	}
+	recordFileWritten(ctx, dest, int64(len(data)))
+	return nil
+}
+
 // --- Env files ---
 
 // sbEnvFileMax bounds an env file; a dotenv file is a few kilobytes.
@@ -1579,7 +1672,10 @@ func sbReadEnvFile(raw string) (values map[string]string, skipped []string, err 
 		return nil, nil, fmt.Errorf("env_file must be an absolute path: %s", raw)
 	}
 	if !sbIsEnvFileName(filepath.Base(clean)) {
-		return nil, nil, fmt.Errorf("env_file must be a dotenv file (.env, .env.<name> or <name>.env): %s", clean)
+		return nil, nil, sbPathRefused{fmt.Errorf("env_file must be a dotenv file (.env, .env.<name> or <name>.env): %s", clean)}
+	}
+	if insideOwnFiles(clean) {
+		return nil, nil, sbPathRefused{errOwnFiles("env_file", clean)}
 	}
 	// Stat before Open, as every file-reading tool here does: a FIFO or
 	// /dev/stdin would block with no timeout in play, /proc files report

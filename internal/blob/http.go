@@ -12,6 +12,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -129,28 +130,135 @@ type treeResponse struct {
 	Entries []TreeEntry `json:"files"`
 }
 
-// guard refuses requests that did not come from this machine's own tools:
+// guard is Guard for the routes of the store.
+func (s *Store) guard(next http.HandlerFunc) http.HandlerFunc { return Guard(next) }
+
+// Guard refuses requests that did not come from this machine's own tools:
 // a Host that is not loopback (DNS rebinding), a browser's cross-site marker.
-func (s *Store) guard(next http.HandlerFunc) http.HandlerFunc {
+// The loopback listener is reachable by every program on the machine and
+// that is intended; a web page in a browser is not one of them. Every route
+// on that listener that returns what a page must not read sits behind it.
+func Guard(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !loopbackHost(r.Host) {
-			writeError(w, http.StatusForbidden, "the blob store answers loopback requests only")
+			refuse(w, r, "host is not loopback", "this endpoint answers loopback requests only")
 			return
 		}
-		if origin := r.Header.Get("Origin"); origin != "" && !loopbackOrigin(origin) {
-			writeError(w, http.StatusForbidden, "cross-site requests are refused")
-			return
-		}
-		switch strings.ToLower(r.Header.Get("Sec-Fetch-Site")) {
-		case "", "same-origin", "none":
-		default:
-			writeError(w, http.StatusForbidden, "cross-site requests are refused")
+		if !fromThisSite(w, r) {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		next(w, r)
 	}
+}
+
+// PageGuard refuses what a page in a browser sends from another site, and
+// lets everything else through. It is Guard without the look at the Host
+// header, for /mcp: an MCP client may reach the listener under a name of its
+// own — from a container, through a forwarded port — and sends no Origin; a
+// page that was rebound to the listener's address sends the Origin of the
+// site it came from with every request that can do anything.
+func PageGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !fromALocalPage(w, r) {
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// fromALocalPage is the rule of PageGuard. A request that names where it
+// comes from is judged by that: a page served from this machine may call,
+// a page from anywhere else may not — whatever the browser makes of the two
+// hosts ("localhost" and "127.0.0.1" are different sites to it). One that
+// names no origin is refused only where the browser says it comes from
+// another site: a client that is no browser sends neither header.
+func fromALocalPage(w http.ResponseWriter, r *http.Request) bool {
+	if origin := r.Header.Get("Origin"); origin != "" {
+		if loopbackOrigin(origin) {
+			return true
+		}
+		refuse(w, r, "cross-site origin", "cross-site requests are refused")
+		return false
+	}
+	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+		refuse(w, r, "cross-site fetch", "cross-site requests are refused")
+		return false
+	}
+	return true
+}
+
+// fromThisSite refuses a request that carries a browser's mark of another
+// site, and reports whether the request may go on.
+func fromThisSite(w http.ResponseWriter, r *http.Request) bool {
+	if origin := r.Header.Get("Origin"); origin != "" && !loopbackOrigin(origin) {
+		refuse(w, r, "cross-site origin", "cross-site requests are refused")
+		return false
+	}
+	switch strings.ToLower(r.Header.Get("Sec-Fetch-Site")) {
+	case "", "same-origin", "none":
+	default:
+		refuse(w, r, "cross-site fetch", "cross-site requests are refused")
+		return false
+	}
+	return true
+}
+
+// refusals limits what the guard writes to the log. A page can send refused
+// requests by the thousand, each with a path as long as it likes: logged
+// one by one they would push everything else out of the log within seconds.
+// Each rule is limited by itself — a harmless refusal does not hide another
+// kind a moment later: its first refusal is logged, and then at most one
+// line a minute, which says how many there were since the line before.
+var refusals struct {
+	mu     sync.Mutex
+	byRule map[string]*refusalCount
+}
+
+type refusalCount struct {
+	last  time.Time // when a refusal of this rule was last logged
+	since int64     // refusals of this rule not logged since
+}
+
+// maxLoggedPath is how much of the path of a refused request is logged.
+const maxLoggedPath = 120
+
+// refuse answers a request the guard stopped and logs it. The record names
+// the rule, the method and the path — not the headers that tripped the rule:
+// they come from whoever sent the request.
+func refuse(w http.ResponseWriter, r *http.Request, reason, msg string) {
+	writeError(w, http.StatusForbidden, msg)
+
+	refusals.mu.Lock()
+	if refusals.byRule == nil {
+		refusals.byRule = map[string]*refusalCount{}
+	}
+	c := refusals.byRule[reason]
+	if c == nil {
+		c = &refusalCount{}
+		refusals.byRule[reason] = c
+	}
+	// By the monotonic clock: setting the clock of the machine back does
+	// not silence the log.
+	if !c.last.IsZero() && time.Since(c.last) < time.Minute {
+		c.since++
+		refusals.mu.Unlock()
+		return
+	}
+	more := c.since
+	c.last, c.since = time.Now(), 0
+	refusals.mu.Unlock()
+
+	path := r.URL.Path
+	if len(path) > maxLoggedPath {
+		path = path[:maxLoggedPath] + "…"
+	}
+	attrs := []any{"reason", reason, "method", r.Method, "path", path}
+	if more > 0 {
+		attrs = append(attrs, "more_since_last_report", more)
+	}
+	guardLog.Warn("request refused", attrs...)
 }
 
 // loopbackHost accepts 127.0.0.1, ::1 and localhost, with or without a port.

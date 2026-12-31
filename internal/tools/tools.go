@@ -2,28 +2,90 @@ package tools
 
 import (
 	"context"
-	"database/sql"
-	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
+	"github.com/smnhffmnn/mux/internal/activity"
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
+
+// registryLog reports what is registered on the MCP server.
+var registryLog = logging.For("mux")
 
 // Dialer is the interface for custom network dialers (e.g. WireGuard tunnels).
 type Dialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 }
 
-// ToolDef pairs a tool definition with its handler.
+// ToolDef pairs a tool definition with its handler and with what mux needs to
+// know about the tool to record its calls.
 type ToolDef struct {
 	Tool    mcp.Tool
 	Handler server.ToolHandlerFunc
+
+	// Access says whether the tool only reads (AccessRead) or may change
+	// something (AccessWrite): something that outlasts the call — a
+	// record, a message, a file, a job that keeps running, a session. That
+	// a call costs money does not make it a write. Every tool declares it;
+	// it is what "show me what the agent changed" filters by. A tool whose
+	// calls differ (a generic request, a command) declares AccessWrite and
+	// narrows the single call with telemetry.SetAccess.
+	//
+	// A reading tool that takes output_file or output_dir writes a file on
+	// the machine mux runs on when a path is passed. Such a call is
+	// recorded as a write (see Declare), and the tool is not announced to
+	// the client as read-only: the content of that file is chosen by the
+	// far side, and its place by the agent.
+	Access string
+	// Secret names the arguments whose value is never recorded, in
+	// addition to those the recorder recognizes by name (password, token,
+	// …): the value of secret_set, for one.
+	Secret []string
+}
+
+// Access classes of a tool, for ToolDef.Access.
+const (
+	AccessRead  = activity.AccessRead
+	AccessWrite = activity.AccessWrite
+)
+
+// fileArguments are the arguments with which a tool is told where on this
+// machine to put what it fetched.
+var fileArguments = []string{"output_file", "output_dir"}
+
+// Declare makes a tool known to the recorder of calls and sets the tool's
+// readOnlyHint: true for a tool that declares AccessRead and can write no
+// file here, false for every other. It returns the tool to register. conn
+// and typ are empty for the tools mux provides itself.
+func (t ToolDef) Declare(name, conn, typ string) mcp.Tool {
+	tool := t.Tool
+	tool.Name = name
+	var files []string
+	for _, arg := range fileArguments {
+		if _, ok := tool.InputSchema.Properties[arg]; ok {
+			files = append(files, arg)
+		}
+	}
+	switch t.Access {
+	case AccessRead:
+		tool.Annotations.ReadOnlyHint = mcp.ToBoolPtr(len(files) == 0)
+	case AccessWrite:
+		tool.Annotations.ReadOnlyHint = mcp.ToBoolPtr(false)
+	}
+	telemetry.DeclareTool(name, telemetry.ToolInfo{
+		Connection:      conn,
+		Type:            typ,
+		Access:          t.Access,
+		SecretArguments: t.Secret,
+		FileArguments:   files,
+	})
+	return tool
 }
 
 // RegisterConnection creates and registers tools for a connection on the MCP server.
@@ -222,7 +284,7 @@ func RegisterConnection(s *server.MCPServer, conn config.Connection, dialer Dial
 		// Passive connection type — no MCP tools.
 		// Used by the git credential helper (mux git-credential) to look up
 		// PATs from the vault. Visible in connection_list for discoverability.
-		log.Printf("[mux] Git credential: %s (%s)", conn.Name, conn.Host)
+		registryLog.Info("git credential registered", "connection", conn.Name, "host", conn.Host)
 		return nil, nil, nil
 	default:
 		if config.IsProxyType(conn.Type) {
@@ -241,23 +303,20 @@ func RegisterConnection(s *server.MCPServer, conn config.Connection, dialer Dial
 		// human-readable display names — sanitize so the result satisfies
 		// the strictest MCP client pattern (^[a-zA-Z0-9_-]{1,64}$).
 		prefixedName := config.SanitizeToolName(conn.Name + "_" + t.Tool.Name)
-		t.Tool.Name = prefixedName
-		s.AddTool(t.Tool, withCallLogging(prefixedName, t.Handler))
-		log.Printf("[mux] Registered: %s", prefixedName)
+		s.AddTool(t.Declare(prefixedName, conn.Name, conn.Type), t.Handler)
+		registryLog.Debug("tool registered", "tool", prefixedName, "connection", conn.Name)
 		names = append(names, prefixedName)
 	}
+	registryLog.Info("connection registered", "connection", conn.Name, "type", conn.Type, "tools", len(names))
 	return names, closer, nil
 }
 
-// withCallLogging wraps a tool handler to log each invocation.
-func withCallLogging(name string, handler server.ToolHandlerFunc) server.ToolHandlerFunc {
-	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		log.Printf("[tool] Call: %s", name)
-		result, err := handler(ctx, req)
-		if err != nil {
-			log.Printf("[tool] Error: %s — %v", name, err)
-		}
-		return result, err
+// RegisterBuiltin registers tools that belong to no connection: the vault,
+// the configuration, the clock.
+func RegisterBuiltin(s *server.MCPServer, defs ...ToolDef) {
+	for _, t := range defs {
+		s.AddTool(t.Declare(t.Tool.Name, "", ""), t.Handler)
+		registryLog.Debug("tool registered", "tool", t.Tool.Name)
 	}
 }
 
@@ -305,41 +364,4 @@ func DefaultInstructions(conn config.Connection) string {
 	default:
 		return ""
 	}
-}
-
-// rowsToJSON converts sql.Rows into a JSON array of objects.
-func rowsToJSON(rows *sql.Rows) (*mcp.CallToolResult, error) {
-	cols, err := rows.Columns()
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("columns error: %v", err)), nil
-	}
-
-	var results []map[string]any
-	for rows.Next() {
-		values := make([]any, len(cols))
-		ptrs := make([]any, len(cols))
-		for i := range values {
-			ptrs[i] = &values[i]
-		}
-		if err := rows.Scan(ptrs...); err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("scan error: %v", err)), nil
-		}
-
-		row := make(map[string]any)
-		for i, col := range cols {
-			v := values[i]
-			if b, ok := v.([]byte); ok {
-				v = string(b)
-			}
-			row[col] = v
-		}
-		results = append(results, row)
-	}
-
-	if results == nil {
-		results = []map[string]any{}
-	}
-
-	data, _ := json.MarshalIndent(results, "", "  ")
-	return mcp.NewToolResultText(string(data)), nil
 }

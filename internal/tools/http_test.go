@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,7 +15,9 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/smnhffmnn/mux/internal/activity"
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 func TestHTTP_CustomHeaders(t *testing.T) {
@@ -298,5 +301,189 @@ func TestHTTP_CredentialStaysOffAPlainRedirect(t *testing.T) {
 		}
 		secure.Close()
 		plain.Close()
+	}
+}
+
+// --- what a call leaves in the activity journal ---
+
+// recordToolCall runs a tool the way the server does — declared, through the
+// middleware — and returns its result and the record the call left.
+func recordToolCall(t *testing.T, td ToolDef, args map[string]any) (*mcp.CallToolResult, activity.Record) {
+	t.Helper()
+	store, stop := telemetry.StartTest(t.TempDir())
+	defer stop()
+	name := "recorded_" + td.Tool.Name
+	td.Declare(name, "test", "test")
+	res, err := telemetry.CallTool(context.Background(), name, td.Handler, args)
+	if err != nil {
+		t.Fatalf("%s: %v", td.Tool.Name, err)
+	}
+	records, err := store.Query(activity.Filter{}, 10)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("%s left %d records (%v), want one", td.Tool.Name, len(records), err)
+	}
+	return res, records[0]
+}
+
+// toolNamed returns the tool of that name.
+func toolNamed(t *testing.T, defs []ToolDef, name string) ToolDef {
+	t.Helper()
+	for _, td := range defs {
+		if td.Tool.Name == name {
+			return td
+		}
+	}
+	t.Fatalf("no tool %q", name)
+	return ToolDef{}
+}
+
+// requireAccess fails for a tool that does not say whether it reads or
+// writes, and for one that says something else than want does. Tools that are
+// not in want must only read.
+func requireAccess(t *testing.T, defs []ToolDef, writes ...string) {
+	t.Helper()
+	if len(defs) == 0 {
+		t.Fatal("no tools")
+	}
+	for _, td := range defs {
+		want := AccessRead
+		if slices.Contains(writes, td.Tool.Name) {
+			want = AccessWrite
+		}
+		if td.Access != want {
+			t.Errorf("%s declares access %q, want %q", td.Tool.Name, td.Access, want)
+		}
+	}
+}
+
+// requireHTTPOperation fails unless the call made a request with that method
+// that was answered with that status, and returns the operation.
+func requireHTTPOperation(t *testing.T, rec activity.Record, method string, status int) activity.Operation {
+	t.Helper()
+	for _, op := range rec.Operations {
+		if op.Kind == activity.KindHTTP && op.Name == method && op.Status == status {
+			return op
+		}
+	}
+	t.Fatalf("no %s request answered %d among the operations: %+v", method, status, rec.Operations)
+	return activity.Operation{}
+}
+
+// requireRefused fails unless the call was refused for that reason.
+func requireRefused(t *testing.T, res *mcp.CallToolResult, rec activity.Record, reason string) {
+	t.Helper()
+	if !res.IsError {
+		t.Errorf("a refused call must be an error result, got %q", resultText(t, res))
+	}
+	if rec.Outcome != activity.OutcomeRefused || rec.Refusal != reason {
+		t.Errorf("outcome %q, refusal %q; want refused for %q", rec.Outcome, rec.Refusal, reason)
+	}
+}
+
+// useTestStateDir points mux's state directory at a temporary one and returns
+// it.
+func useTestStateDir(t *testing.T) string {
+	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	// The check looks at the configuration directory as well; a test has
+	// no business in the real one.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	dir := config.StateDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !insideOwnState(filepath.Join(dir, "activity.jsonl")) {
+		t.Skipf("the state directory %q does not follow XDG_STATE_HOME on this platform", dir)
+	}
+	return dir
+}
+
+func TestHTTP_ToolsDeclareAccess(t *testing.T) {
+	requireAccess(t, newTestHTTP(t, config.Connection{URL: "https://api.example.com"}).Tools(), "request")
+	readOnly := newTestHTTP(t, config.Connection{URL: "https://api.example.com", ReadOnly: true}).Tools()
+	requireAccess(t, readOnly)
+	if len(readOnly) != 1 {
+		t.Errorf("a read-only connection offers %d tools, want get alone", len(readOnly))
+	}
+}
+
+func TestHTTP_CallsAreRecorded(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		w.Write(make([]byte, maxResponseBody+1))
+	}))
+	defer api.Close()
+	tools := newTestHTTP(t, config.Connection{URL: api.URL}).Tools()
+
+	res, rec := recordToolCall(t, toolNamed(t, tools, "get"), map[string]any{"path": "/big?q=secret"})
+	if res.IsError || rec.Outcome != activity.OutcomeOK || rec.Access != activity.AccessRead {
+		t.Errorf("get: outcome %q, access %q", rec.Outcome, rec.Access)
+	}
+	op := requireHTTPOperation(t, rec, http.MethodGet, http.StatusOK)
+	if strings.Contains(op.Detail, "secret") || !strings.Contains(op.Detail, "/big?q=") {
+		t.Errorf("recorded URL = %q, want the path with the query value redacted", op.Detail)
+	}
+	// The body was longer than the tool inlines: the result says so, and so
+	// does the record.
+	if rec.Result == nil || !rec.Result.Truncated {
+		t.Errorf("result = %+v, want it marked as truncated", rec.Result)
+	}
+
+	_, rec = recordToolCall(t, toolNamed(t, tools, "request"), map[string]any{"method": "POST", "path": "/things", "body": `{"a":1}`})
+	requireHTTPOperation(t, rec, http.MethodPost, http.StatusCreated)
+	if rec.Access != activity.AccessWrite || (rec.Result != nil && rec.Result.Truncated) {
+		t.Errorf("request: access %q, result %+v", rec.Access, rec.Result)
+	}
+	if strings.Contains(string(rec.Arguments), `{"a":1}`) {
+		t.Errorf("the body was recorded: %s", rec.Arguments)
+	}
+}
+
+// Neither an upload from mux's state directory nor a response written into it:
+// the journal of every session lies there.
+func TestHTTP_StateDirectoryIsRefused(t *testing.T) {
+	state := useTestStateDir(t)
+	journal := filepath.Join(state, "activity.jsonl")
+	if err := os.WriteFile(journal, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	api := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("the request went out")
+	}))
+	defer api.Close()
+	tools := newTestHTTP(t, config.Connection{URL: api.URL}).Tools()
+
+	res, rec := recordToolCall(t, toolNamed(t, tools, "request"), map[string]any{"method": "POST", "path": "/upload", "file_path": journal})
+	requireRefused(t, res, rec, telemetry.RefusedPath)
+	if text := resultText(t, res); !strings.Contains(text, "file_path") || !strings.Contains(text, "own directories") {
+		t.Errorf("upload: %q", text)
+	}
+
+	res, rec = recordToolCall(t, toolNamed(t, tools, "get"), map[string]any{"path": "/x", "output_file": filepath.Join(state, "planted.jsonl")})
+	requireRefused(t, res, rec, telemetry.RefusedPath)
+	if text := resultText(t, res); !strings.Contains(text, "output_file") || !strings.Contains(text, "own directories") {
+		t.Errorf("output_file: %q", text)
+	}
+
+	// The configuration directory holds the credentials of every connection.
+	if err := os.MkdirAll(config.Dir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	secrets := filepath.Join(config.Dir(), "secrets.toml")
+	if err := os.WriteFile(secrets, []byte("key = \"value\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, rec = recordToolCall(t, toolNamed(t, tools, "request"), map[string]any{"method": "POST", "path": "/upload", "file_path": secrets})
+	requireRefused(t, res, rec, telemetry.RefusedPath)
+	res, rec = recordToolCall(t, toolNamed(t, tools, "get"), map[string]any{"path": "/x", "output_file": filepath.Join(config.Dir(), "config.toml")})
+	requireRefused(t, res, rec, telemetry.RefusedPath)
+
+	// An argument that is merely unusable is an error, not a refusal.
+	res, rec = recordToolCall(t, toolNamed(t, tools, "get"), map[string]any{"path": "/x", "output_file": "relative.bin"})
+	if !res.IsError || rec.Outcome != activity.OutcomeError {
+		t.Errorf("relative output_file: outcome %q, want an error", rec.Outcome)
 	}
 }

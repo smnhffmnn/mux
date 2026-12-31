@@ -13,6 +13,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // elevenlabsMaxBody caps inlined responses. Binary payload never takes that
@@ -89,7 +90,7 @@ func NewElevenLabs(conn config.Connection, dialer Dialer) (*ElevenLabs, error) {
 
 	return &ElevenLabs{
 		client: &http.Client{
-			Transport: transport,
+			Transport: telemetry.Transport(transport),
 			// Covers the whole exchange including streaming the audio to disk,
 			// so it has to outlast a long narration — not just the API call.
 			Timeout: 10 * time.Minute,
@@ -134,6 +135,7 @@ func (e *ElevenLabs) Tools() []ToolDef {
 				mcp.WithString("output_file", mcp.Description(outputFileDesc)),
 			),
 			Handler: e.handleGet,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("post",
@@ -154,6 +156,7 @@ func (e *ElevenLabs) Tools() []ToolDef {
 				mcp.WithString("output_file", mcp.Description(outputFileDesc)),
 			),
 			Handler: e.handlePost,
+			Access:  AccessWrite,
 		},
 	}
 }
@@ -185,7 +188,7 @@ func (e *ElevenLabs) doRequest(ctx context.Context, method string, req mcp.CallT
 	// failing on the path afterwards would throw the paid-for audio away.
 	outputFile := req.GetString("output_file", "")
 	if outputFile != "" {
-		clean, err := validateOutputFile(outputFile)
+		clean, err := validateOutputFile(ctx, outputFile)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}

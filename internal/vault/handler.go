@@ -3,10 +3,11 @@ package vault
 import (
 	"encoding/json"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
 	"time"
+
+	"github.com/smnhffmnn/mux/internal/logging"
 )
 
 // VaultHandlers holds pre-built HTTP handlers with shared rate limiters.
@@ -162,7 +163,7 @@ func handleMigrate(v *Vault) http.HandlerFunc {
 		migrated := 0
 		for key, value := range req.Secrets {
 			if err := v.SetSecret(key, value); err != nil {
-				log.Printf("[vault] migrate %q: %v", key, err)
+				logger.Warn("secret migration failed", "key", key, logging.Err(err))
 				continue
 			}
 			migrated++
@@ -342,7 +343,7 @@ func handleSSHLoad(mgr *SSHManager) http.HandlerFunc {
 			return
 		}
 
-		log.Printf("[vault] SSH key loaded into agent (fingerprint: %s)", fingerprint)
+		logger.Info("ssh key loaded into agent", "fingerprint", fingerprint)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":      "loaded",
 			"fingerprint": fingerprint,
@@ -356,7 +357,7 @@ func handleSSHUnload(mgr *SSHManager) http.HandlerFunc {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
-		log.Println("[vault] SSH key removed from agent")
+		logger.Info("ssh key removed from agent")
 		writeJSON(w, http.StatusOK, map[string]string{"status": "unloaded"})
 	}
 }
@@ -388,7 +389,7 @@ func handleSSHImport(mgr *SSHManager) http.HandlerFunc {
 			return
 		}
 
-		log.Printf("[vault] SSH key imported (fingerprint: %s)", fingerprint)
+		logger.Info("ssh key imported", "fingerprint", fingerprint)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":      "imported",
 			"fingerprint": fingerprint,

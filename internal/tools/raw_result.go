@@ -7,6 +7,9 @@ import (
 	"strconv"
 
 	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/smnhffmnn/mux/internal/blob"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // rawHTTPResult renders a pass-through response as the agent should see it:
@@ -23,6 +26,7 @@ func rawHTTPResult(resp *http.Response, inlineMax int, truncHint string) (*mcp.C
 	if len(data) > inlineMax {
 		data = data[:inlineMax]
 		truncated = true
+		telemetry.Truncated(responseContext(resp), "response body at "+blob.FormatSize(int64(inlineMax)))
 	}
 	text := fmt.Sprintf("HTTP %d %s\n\n%s", resp.StatusCode, http.StatusText(resp.StatusCode), string(data))
 	if truncated {

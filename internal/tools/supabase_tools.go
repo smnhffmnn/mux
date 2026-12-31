@@ -24,16 +24,16 @@ func (s *Supabase) Tools() []ToolDef {
 		{
 			Tool: mcp.NewTool("project",
 				mcp.WithDescription(withInstructions("The project this connection acts on: ref, name, region, status, organization and database host. Also reports whether the connection is read-only.")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: s.handleProject,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("functions_list",
 				mcp.WithDescription(withInstructions("The project's Edge Functions: slug, status, version, verify_jwt, entrypoint and import map paths as deployed, created and updated times (UTC). The version advances with every deploy, from the CLI as well as from here.")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: s.handleFunctionsList,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("function_get",
@@ -43,16 +43,16 @@ func (s *Supabase) Tools() []ToolDef {
 				mcp.WithString("slug", mcp.Required(), mcp.Description("Function slug, as listed by functions_list")),
 				mcp.WithString("file", mcp.Description("Path of one file to return inline — as listed in files, or its unique suffix (index.ts)")),
 				mcp.WithString("output_dir", mcp.Description("\"blob\" to receive all files as one tree blob (works from any machine), or an absolute directory to write them into where you and mux share a disk, keeping their paths (created if missing; existing files are not overwritten)")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: s.handleFunctionGet,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("secrets_list",
 				mcp.WithDescription("Names of the project's function secrets with their update time. Values are never returned."),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: s.handleSecretsList,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("sql_query",
@@ -64,6 +64,11 @@ func (s *Supabase) Tools() []ToolDef {
 				mcp.WithBoolean("read_only", mcp.Description("Run as the read-only database user (default: the connection's read_only setting)")),
 			),
 			Handler: s.handleSQLQuery,
+			// A write unless the call runs on the read-only endpoint, which
+			// the handler reports. The parameters are the data of the
+			// statement, which the record keeps no more than its literals.
+			Access: AccessWrite,
+			Secret: []string{"parameters"},
 		},
 		{
 			Tool: mcp.NewTool("logs",
@@ -78,24 +83,24 @@ func (s *Supabase) Tools() []ToolDef {
 				mcp.WithString("end", mcp.Description("Window end (default: now)")),
 				mcp.WithNumber("limit", mcp.Description("Rows (default 100, max 1000), newest first")),
 				mcp.WithString("sql", mcp.Description("Your own ClickHouse SQL instead of the built query (not with function or search)")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: s.handleLogs,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("migrations_list",
 				mcp.WithDescription("The project's migration history (supabase_migrations.schema_migrations): version and name of every applied migration, oldest first. Versions come from the file name when the supabase CLI applied a migration and from the server when the API did (Lovable, migrations_apply) — then only the name ties an entry to a file."),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: s.handleMigrationsList,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("migrations_pending",
 				mcp.WithDescription("Compare the migration files of a checkout (supabase/migrations/<version>_<name>.sql under path — a tree blob or a local directory) with the project's history and list what is pending, in the order it would be applied. A file counts as applied when the history has its version, its file stem or its name part. Changes nothing."),
 				mcp.WithString("path", mcp.Required(), mcp.Description("The project root: blob:<id> of a tree uploaded to mux (tar -C <project root> -cz supabase | curl --data-binary @- '…/blob?tree=1' — works from any machine), or an absolute path where you and mux share a disk. Must contain supabase/migrations.")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: s.handleMigrationsPending,
+			Access:  AccessRead,
 		},
 	}
 	if s.readOnly {
@@ -113,6 +118,7 @@ func (s *Supabase) Tools() []ToolDef {
 				mcp.WithDestructiveHintAnnotation(true),
 			),
 			Handler: s.handleMigrationsApply,
+			Access:  AccessWrite,
 		},
 	)
 	tools = append(tools,
@@ -129,6 +135,7 @@ func (s *Supabase) Tools() []ToolDef {
 				mcp.WithBoolean("dry_run", mcp.Description("Only compute and show what would be uploaded (default false)")),
 			),
 			Handler: s.handleFunctionDeploy,
+			Access:  AccessWrite,
 		},
 		ToolDef{
 			Tool: mcp.NewTool("function_delete",
@@ -137,6 +144,7 @@ func (s *Supabase) Tools() []ToolDef {
 				mcp.WithDestructiveHintAnnotation(true),
 			),
 			Handler: s.handleFunctionDelete,
+			Access:  AccessWrite,
 		},
 		ToolDef{
 			Tool: mcp.NewTool("secrets_set",
@@ -146,6 +154,7 @@ func (s *Supabase) Tools() []ToolDef {
 				mcp.WithObject("secrets", mcp.Description("Secrets as name → value, e.g. {\"OPENAI_API_KEY\": \"sk-…\"} (merged with env_file; the call wins on a duplicate)")),
 			),
 			Handler: s.handleSecretsSet,
+			Access:  AccessWrite,
 		},
 		ToolDef{
 			Tool: mcp.NewTool("secrets_delete",
@@ -154,6 +163,7 @@ func (s *Supabase) Tools() []ToolDef {
 				mcp.WithDestructiveHintAnnotation(true),
 			),
 			Handler: s.handleSecretsDelete,
+			Access:  AccessWrite,
 		},
 	)
 	return tools

@@ -17,6 +17,8 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 const (
@@ -88,6 +90,8 @@ on ImmoScout24). The agent navigates the site via the actual UI and is much
 harder to fingerprint as a bot. Trade-off: ~$0.10 per run + LLM tokens, and
 ~5–10 minutes per task. Only use when stateless scrape has actually failed.`
 
+var hyperbrowserLog = logging.For("hyperbrowser")
+
 // Hyperbrowser wraps the Hyperbrowser REST API as MCP tools.
 type Hyperbrowser struct {
 	client  *http.Client
@@ -124,7 +128,7 @@ func NewHyperbrowser(conn config.Connection, dialer Dialer) (*Hyperbrowser, erro
 
 	return &Hyperbrowser{
 		client: &http.Client{
-			Transport: transport,
+			Transport: telemetry.Transport(transport),
 			// No client-level timeout — per-job ctx deadlines bound polling instead.
 			// A short Timeout here would kill long-running waitForJob loops.
 		},
@@ -151,6 +155,7 @@ func (h *Hyperbrowser) Tools() []ToolDef {
 				mcp.WithString("session_id", mcp.Description(sessionIDDesc)),
 			),
 			Handler: h.handleScrape,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("extract",
@@ -164,6 +169,7 @@ func (h *Hyperbrowser) Tools() []ToolDef {
 				mcp.WithString("session_id", mcp.Description(sessionIDDesc)),
 			),
 			Handler: h.handleExtract,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("crawl",
@@ -178,6 +184,7 @@ func (h *Hyperbrowser) Tools() []ToolDef {
 				mcp.WithString("session_id", mcp.Description(sessionIDDesc)),
 			),
 			Handler: h.handleCrawl,
+			Access:  AccessWrite, // starts a job that keeps running after the call
 		},
 		{
 			Tool: mcp.NewTool("crawl_status",
@@ -185,6 +192,7 @@ func (h *Hyperbrowser) Tools() []ToolDef {
 				mcp.WithString("job_id", mcp.Required(), mcp.Description("Crawl job ID returned by the crawl tool")),
 			),
 			Handler: h.handleCrawlStatus,
+			Access:  AccessRead,
 		},
 
 		// --- Session lifecycle ---
@@ -197,6 +205,7 @@ func (h *Hyperbrowser) Tools() []ToolDef {
 				mcp.WithString("profile_id", mcp.Description("Optional ID of a previously-created browser profile to attach to this session.")),
 			),
 			Handler: h.handleSessionCreate,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("session_stop",
@@ -204,12 +213,14 @@ func (h *Hyperbrowser) Tools() []ToolDef {
 				mcp.WithString("session_id", mcp.Required(), mcp.Description("Session ID from session_create.")),
 			),
 			Handler: h.handleSessionStop,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("session_list",
 				mcp.WithDescription("List all active browser sessions on the account. Use to find sessions that are still running and may need to be stopped."),
 			),
 			Handler: h.handleSessionList,
+			Access:  AccessRead,
 		},
 
 		// --- Browser-Use Agent (LLM-driven navigation) ---
@@ -225,6 +236,7 @@ func (h *Hyperbrowser) Tools() []ToolDef {
 				mcp.WithString("proxy_country", mcp.Description("Two-letter country code for the proxy (ignored if session_id is set).")),
 			),
 			Handler: h.handleAgentStart,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("browser_use_agent_status",
@@ -232,6 +244,7 @@ func (h *Hyperbrowser) Tools() []ToolDef {
 				mcp.WithString("job_id", mcp.Required(), mcp.Description("Job ID from browser_use_agent_start.")),
 			),
 			Handler: h.handleAgentStatus,
+			Access:  AccessRead,
 		},
 
 		// --- CDP evaluate (DOM inspection in an active session) ---
@@ -246,6 +259,7 @@ func (h *Hyperbrowser) Tools() []ToolDef {
 				mcp.WithString("target_url_pattern", mcp.Description("Optional substring match against the candidate page targets' URLs. Useful when the session may have multiple tabs open and you want to pin evaluation to a specific page (e.g. \"example.com\"). If omitted, the first page target wins.")),
 			),
 			Handler: h.handleCDPEvaluate,
+			Access:  AccessWrite,
 		},
 	}
 }

@@ -17,7 +17,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"strconv"
 	"strings"
@@ -26,7 +25,14 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/smnhffmnn/mux/internal/logging"
 )
+
+// logger is the diagnostic log of every SSH connection mux opens, for the ssh
+// connection type and for ssh tunnels alike; the attribute "connection" says
+// which one.
+var logger = logging.For("ssh")
 
 // Dialer opens the TCP connection the SSH handshake runs over. A tunnel
 // implements it to route one SSH hop through another; nil means the host's
@@ -67,8 +73,6 @@ type Config struct {
 	// KeepaliveInterval is the probe interval for idle connections;
 	// 0 = DefaultKeepaliveInterval.
 	KeepaliveInterval time.Duration
-	// Logf receives diagnostic lines; nil = log.Printf.
-	Logf func(format string, args ...any)
 }
 
 // Client is a managed SSH connection: it connects lazily (or on Connect),
@@ -81,7 +85,6 @@ type Client struct {
 	auth authSource
 	// authDesc describes the key source for log lines and test results.
 	authDesc string
-	logf     func(string, ...any)
 
 	// hostKey is the verifier the client was created with. A pinned key is
 	// final; a known_hosts policy is re-read at every handshake (see
@@ -128,17 +131,10 @@ func New(cfg Config) (*Client, error) {
 	if cfg.KeepaliveInterval == 0 {
 		cfg.KeepaliveInterval = DefaultKeepaliveInterval
 	}
-	logf := cfg.Logf
-	if logf == nil {
-		logf = log.Printf
-	}
 
 	auth, authDesc, err := cfg.Key.resolve()
 	if err != nil {
 		return nil, fmt.Errorf("ssh %s: %w", cfg.Name, err)
-	}
-	if cfg.HostKey.Logf == nil {
-		cfg.HostKey.Logf = logf
 	}
 	hostKey, err := cfg.HostKey.Verifier()
 	if err != nil {
@@ -150,7 +146,6 @@ func New(cfg Config) (*Client, error) {
 		addr:     net.JoinHostPort(cfg.Host, strconv.Itoa(port)),
 		auth:     auth,
 		authDesc: authDesc,
-		logf:     logf,
 		hostKey:  hostKey,
 		done:     make(chan struct{}),
 	}, nil
@@ -246,7 +241,7 @@ func (c *Client) Reconnect(ctx context.Context, stale *ssh.Client) (*ssh.Client,
 
 	c.Touch()
 	c.keepalive.Do(func() { go c.keepaliveLoop() })
-	c.logf("[ssh] %s: connected to %s (%s; %s)", c.cfg.Name, c.Target(), c.authDesc, c.hostKey.Description)
+	logger.InfoContext(ctx, "connected", "connection", c.cfg.Name, "endpoint", c.addr, "user", c.cfg.User, "auth", c.authDesc, "host_key", c.hostKey.Description)
 	return client, nil
 }
 
@@ -271,11 +266,15 @@ func (c *Client) handshake(ctx context.Context) (*ssh.Client, error) {
 		// known_hosts may have changed since New — the unknown-host error
 		// tells the user which line to add, and the next attempt must see
 		// it. Fall back to the verifier from New if the files became
-		// unreadable.
+		// unreadable — but not when what cannot be read is a revocation:
+		// the files as they were at the start know nothing of the keys
+		// revoked since.
 		if fresh, err := c.cfg.HostKey.Verifier(); err == nil {
 			verifier = fresh
+		} else if errors.Is(err, ErrRevocationUnreadable) {
+			return nil, fmt.Errorf("ssh %s: %w", c.cfg.Name, err)
 		} else {
-			c.logf("[ssh] %s: known_hosts could not be re-read (%v), using the files as loaded at start", c.cfg.Name, err)
+			logger.WarnContext(ctx, "known_hosts could not be re-read, using the files as loaded at start", "connection", c.cfg.Name, logging.Err(err))
 		}
 	}
 	var algos []string
@@ -354,7 +353,7 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 	if !IsTransportError(err) {
 		return nil, err
 	}
-	c.logf("[ssh] %s: dial %s failed (%v), reconnecting", c.cfg.Name, address, err)
+	logger.WarnContext(ctx, "dial through the connection failed, reconnecting", "connection", c.cfg.Name, "address", address, logging.Err(err))
 	client, err = c.Reconnect(ctx, client)
 	if err != nil {
 		return nil, err
@@ -540,7 +539,7 @@ func (c *Client) keepaliveLoop() {
 			if c.sinceLastSeen() < interval {
 				return // data arrived while the probe was pending
 			}
-			c.logf("[ssh] %s: keepalive failed (%v) with no traffic for %s, marking connection dead", c.cfg.Name, err, c.sinceLastSeen().Round(time.Second))
+			logger.Warn("keepalive failed with no traffic, marking connection dead", "connection", c.cfg.Name, "idle", c.sinceLastSeen().Round(time.Second), logging.Err(err))
 			c.Invalidate(client)
 		}(client)
 	}

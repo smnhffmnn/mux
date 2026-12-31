@@ -2,12 +2,15 @@ package sshclient
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -16,11 +19,11 @@ import (
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
+	"golang.org/x/crypto/ssh/knownhosts"
 
+	"github.com/smnhffmnn/mux/internal/logging"
 	"github.com/smnhffmnn/mux/internal/sshclient/sshtest"
 )
-
-func discardLog(string, ...any) {}
 
 func TestKeySource_ParsePlainAndEncrypted(t *testing.T) {
 	_, plain := sshtest.GenerateKey(t, "")
@@ -115,7 +118,6 @@ func TestClient_PinnedHostKey(t *testing.T) {
 		Name: "t", Host: srv.Host, Port: srv.Port, User: srv.User,
 		Key:     KeySource{PrivateKey: keyPEM},
 		HostKey: HostKeyPolicy{Pinned: srv.AuthorizedKeyLine()},
-		Logf:    discardLog,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +139,6 @@ func TestClient_PinnedHostKey(t *testing.T) {
 		Name: "t2", Host: srv.Host, Port: srv.Port, User: srv.User,
 		Key:     KeySource{PrivateKey: keyPEM},
 		HostKey: HostKeyPolicy{Pinned: other.AuthorizedKeyLine()},
-		Logf:    discardLog,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -159,7 +160,6 @@ func TestClient_KnownHosts(t *testing.T) {
 	c, err := New(Config{
 		Name: "t", Host: srv.Host, Port: srv.Port, User: srv.User,
 		Key: KeySource{PrivateKey: keyPEM}, HostKey: HostKeyPolicy{KnownHosts: []string{missing}},
-		Logf: discardLog,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -186,7 +186,6 @@ func TestClient_KnownHosts(t *testing.T) {
 	c, err = New(Config{
 		Name: "t", Host: srv.Host, Port: srv.Port, User: srv.User,
 		Key: KeySource{PrivateKey: keyPEM}, HostKey: HostKeyPolicy{KnownHosts: []string{missing}},
-		Logf: discardLog,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -205,7 +204,6 @@ func TestClient_KnownHosts(t *testing.T) {
 	c, err = New(Config{
 		Name: "t", Host: srv.Host, Port: srv.Port, User: srv.User,
 		Key: KeySource{PrivateKey: keyPEM}, HostKey: HostKeyPolicy{KnownHosts: []string{missing}},
-		Logf: discardLog,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -225,7 +223,6 @@ func TestClient_PublicKeyAuthAndReconnect(t *testing.T) {
 		Name: "t", Host: srv.Host, Port: srv.Port, User: "deploy",
 		Key:     KeySource{PrivateKey: keyPEM, Passphrase: "pw"},
 		HostKey: HostKeyPolicy{Pinned: srv.AuthorizedKeyLine()},
-		Logf:    discardLog,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -271,7 +268,6 @@ func TestClient_PublicKeyAuthAndReconnect(t *testing.T) {
 		Name: "t", Host: srv.Host, Port: srv.Port, User: "nobody",
 		Key:     KeySource{PrivateKey: keyPEM, Passphrase: "pw"},
 		HostKey: HostKeyPolicy{Pinned: srv.AuthorizedKeyLine()},
-		Logf:    discardLog,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -288,7 +284,6 @@ func TestClient_Closed(t *testing.T) {
 	c, err := New(Config{
 		Name: "t", Host: srv.Host, Port: srv.Port, User: srv.User,
 		Key: KeySource{PrivateKey: keyPEM}, HostKey: HostKeyPolicy{Pinned: srv.AuthorizedKeyLine()},
-		Logf: discardLog,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -308,7 +303,7 @@ func TestClient_DialTimeout(t *testing.T) {
 	c, err := New(Config{
 		Name: "t", Host: "192.0.2.1", Port: 22, User: "x",
 		Key: KeySource{PrivateKey: keyPEM}, HostKey: HostKeyPolicy{Insecure: true},
-		Timeout: 200 * time.Millisecond, Logf: discardLog,
+		Timeout: 200 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -336,8 +331,50 @@ func TestDefaultKnownHostsFiles(t *testing.T) {
 
 func itoa(i int) string { return strconv.Itoa(i) }
 
+// skippedLines returns the line numbers of the warnings about skipped
+// known_hosts lines among entries, in the order they were logged, and checks
+// each of them: a warning of the component "ssh" that names the original file
+// and carries the parser's reason, not the temporary copy.
+func skippedLines(t *testing.T, entries []logging.Entry, file string) []int64 {
+	t.Helper()
+	var lines []int64
+	for _, e := range entries {
+		if e.Message != "known_hosts line skipped, the parser rejects it" {
+			continue
+		}
+		if e.Component != "ssh" || e.Level != slog.LevelWarn {
+			t.Errorf("skipped line logged as %s by %q, want a warning by \"ssh\"", e.Level, e.Component)
+		}
+		if path, _ := e.Attr("path"); path != file {
+			t.Errorf("skipped line names %v, want the original file %s", path, file)
+		}
+		if reason, _ := e.Attr("err"); reason == "" || reason == nil || strings.Contains(fmt.Sprint(reason), "mux-known_hosts-") {
+			t.Errorf("skipped line carries reason %q, want the parser's reason without the temporary file", reason)
+		}
+		line, _ := e.Attr("line")
+		n, ok := line.(int64)
+		if !ok {
+			t.Fatalf("line attribute is %T (%v), want a number", line, line)
+		}
+		lines = append(lines, n)
+	}
+	return lines
+}
+
+// leftoverKnownHostsCopies fails the test when a temporary file of
+// loadKnownHosts is still there. The test must have pointed TMPDIR at a
+// directory of its own.
+func leftoverKnownHostsCopies(t *testing.T) {
+	t.Helper()
+	matches, _ := filepath.Glob(filepath.Join(os.TempDir(), "mux-known_hosts-*"))
+	if len(matches) != 0 {
+		t.Errorf("temporary known_hosts files left behind: %v", matches)
+	}
+}
+
 // TestClient_KnownHostsSkipsJunkLines: OpenSSH ignores a malformed known_hosts
-// line; mux must not let one take every SSH connection down.
+// line; mux must not let one take every SSH connection down — and says which
+// lines it skipped, whatever the library does with them by itself.
 func TestClient_KnownHostsSkipsJunkLines(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir()) // the leftover check below must see only this test's copies
 	srv := sshtest.New(t)
@@ -350,47 +387,245 @@ func TestClient_KnownHostsSkipsJunkLines(t *testing.T) {
 	if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var logged []string
+	entries, restore := logging.Capture()
+	defer restore()
 	c, err := New(Config{
 		Name: "t", Host: srv.Host, Port: srv.Port, User: srv.User,
 		Key:     KeySource{PrivateKey: keyPEM},
 		HostKey: HostKeyPolicy{KnownHosts: []string{file}},
-		Logf:    func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) },
 	})
 	if err != nil {
 		t.Fatalf("New with junk lines: %v", err)
 	}
 	defer c.Close()
+	// New reads the file once: one warning per junk line, in file order.
+	if got := skippedLines(t, entries(), file); !slices.Equal(got, []int64{2, 4}) {
+		t.Errorf("after New: skipped lines %v, want [2 4]: %v", got, entries())
+	}
+
 	if err := c.Connect(context.Background()); err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	// The files are read at New and again at the handshake, so each junk line
-	// is reported per read; count distinct lines.
-	skipped := map[string]bool{}
-	for _, l := range logged {
-		if i := strings.Index(l, "skipping line"); i >= 0 {
-			skipped[l[:i]] = true
+	// The handshake reads the file again and reports its junk lines again.
+	if got := skippedLines(t, entries(), file); !slices.Equal(got, []int64{2, 4, 2, 4}) {
+		t.Errorf("after the handshake: skipped lines %v, want [2 4 2 4]: %v", got, entries())
+	}
+	leftoverKnownHostsCopies(t)
+}
+
+// TestClient_KnownHostsJunkOnly: a known_hosts file without one valid line is
+// an empty one — the host is unknown and the error says which line to add —
+// not a reason to refuse every connection.
+func TestClient_KnownHostsJunkOnly(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	srv := sshtest.New(t)
+	_, keyPEM := sshtest.GenerateKey(t, "")
+	file := filepath.Join(t.TempDir(), "known_hosts")
+
+	connect := func(content string) (connectErr error, skipped []int64) {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		entries, restore := logging.Capture()
+		defer restore()
+		c, err := New(Config{
+			Name: "t", Host: srv.Host, Port: srv.Port, User: srv.User,
+			Key:     KeySource{PrivateKey: keyPEM},
+			HostKey: HostKeyPolicy{KnownHosts: []string{file}},
+		})
+		if err != nil {
+			t.Fatalf("New with known_hosts %q: %v", content, err)
+		}
+		defer c.Close()
+		skipped = skippedLines(t, entries(), file)
+		return c.Connect(context.Background()), skipped
+	}
+
+	wantErr, skipped := connect("")
+	if wantErr == nil || !strings.Contains(wantErr.Error(), "not known") || !strings.Contains(wantErr.Error(), file) {
+		t.Fatalf("empty known_hosts: got %v, want the unknown host error", wantErr)
+	}
+	if len(skipped) != 0 {
+		t.Errorf("empty known_hosts: skipped lines %v, want none", skipped)
+	}
+
+	gotErr, skipped := connect("# comment\n" +
+		"some.host.example: Connection timed out\n" +
+		"\n" +
+		"broken line without a key\n")
+	if gotErr == nil || gotErr.Error() != wantErr.Error() {
+		t.Errorf("known_hosts with junk only:\n got %v\nwant %v", gotErr, wantErr)
+	}
+	if !slices.Equal(skipped, []int64{2, 4}) {
+		t.Errorf("known_hosts with junk only: skipped lines %v at New, want [2 4]", skipped)
+	}
+	leftoverKnownHostsCopies(t)
+}
+
+// TestKnownHostsFilterKeepsWhatTheParserAccepts: the filter drops what the
+// parser rejects and nothing else. Certificate authorities, revoked keys,
+// hashed host names and CRLF line endings come through, and a known key is
+// still reported with its line in the original file.
+func TestKnownHostsFilterKeepsWhatTheParserAccepts(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	newKey := func() ssh.Signer {
+		signer, _ := sshtest.GenerateKey(t, "")
+		return signer
+	}
+	keyText := func(key ssh.PublicKey) string {
+		return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
+	}
+	ca, otherCA := newKey(), newKey()
+	revoked, hashed, plain, stranger := newKey().PublicKey(), newKey().PublicKey(), newKey().PublicKey(), newKey().PublicKey()
+
+	file := filepath.Join(t.TempDir(), "known_hosts")
+	content := strings.Join([]string{
+		/*  1 */ "# comment",
+		/*  2 */ "some.host.example: Connection timed out",
+		/*  3 */ "@cert-authority *.ca.example " + keyText(ca.PublicKey()),
+		/*  4 */ "@revoked * " + keyText(revoked),
+		/*  5 */ knownhosts.HashHostname("hashed.example") + " " + keyText(hashed),
+		/*  6 */ "@no-such-marker marker.example " + keyText(plain),
+		/*  7 */ "plain.example " + keyText(plain) + " with a comment\r", // CRLF line ending
+		/*  8 */ "revoked.example " + keyText(revoked),
+		/*  9 */ "long.example " + strings.Repeat("A", 70_000), // longer than the parser reads
+		/* 10 */ " \t\r",
+		/* 11 */ "",
+	}, "\n")
+	if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, restore := logging.Capture()
+	defer restore()
+	verifier, err := HostKeyPolicy{KnownHosts: []string{file}}.Verifier()
+	if err != nil {
+		t.Fatalf("Verifier: %v", err)
+	}
+	if got := skippedLines(t, entries(), file); !slices.Equal(got, []int64{2, 6, 9}) {
+		t.Errorf("skipped lines %v, want [2 6 9]: %v", got, entries())
+	}
+	leftoverKnownHostsCopies(t)
+
+	remote := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 22}
+	check := func(host string, key ssh.PublicKey) error {
+		return verifier.Callback(host+":22", remote, key)
+	}
+
+	if err := check("hashed.example", hashed); err != nil {
+		t.Errorf("host known by a hashed name: %v", err)
+	}
+	if algos := verifier.Algorithms("hashed.example:22"); len(algos) == 0 || algos[0] != ssh.KeyAlgoED25519 {
+		t.Errorf("host known by a hashed name: algorithms %v, want ssh-ed25519 first", algos)
+	}
+	if err := check("plain.example", plain); err != nil {
+		t.Errorf("host on a line with a CRLF ending: %v", err)
+	}
+	if err := check("marker.example", plain); err == nil || !strings.Contains(err.Error(), "not known") {
+		t.Errorf("host on a line with an unknown marker: got %v, want it unknown", err)
+	}
+
+	var revokedErr *knownhosts.RevokedError
+	if err := check("revoked.example", revoked); !errors.As(err, &revokedErr) {
+		t.Errorf("revoked key: got %v, want a RevokedError", err)
+	}
+
+	hostCert := func(authority ssh.Signer) *ssh.Certificate {
+		cert := &ssh.Certificate{
+			Key:             newKey().PublicKey(),
+			CertType:        ssh.HostCert,
+			KeyId:           "node",
+			ValidPrincipals: []string{"node.ca.example"},
+			ValidBefore:     ssh.CertTimeInfinity,
+		}
+		if err := cert.SignCert(rand.Reader, authority); err != nil {
+			t.Fatalf("sign host certificate: %v", err)
+		}
+		return cert
+	}
+	if err := check("node.ca.example", hostCert(ca)); err != nil {
+		t.Errorf("certificate of the listed authority: %v", err)
+	}
+	if err := check("node.ca.example", hostCert(otherCA)); err == nil {
+		t.Error("certificate of an authority that is not listed was accepted")
+	}
+
+	// Line 7 of the original, although two lines before it were blanked.
+	err = check("plain.example", stranger)
+	if err == nil || !strings.Contains(err.Error(), "HOST KEY MISMATCH") || !strings.Contains(err.Error(), fmt.Sprintf("(%s:7)", file)) {
+		t.Errorf("changed host key: got %v, want HOST KEY MISMATCH naming %s:7", err, file)
+	}
+}
+
+// TestKnownHostsUnreadableFile: a file that exists and cannot be read is an
+// error, not an empty file.
+func TestKnownHostsUnreadableFile(t *testing.T) {
+	dir := t.TempDir() // a directory: present, and not readable as a file
+	_, err := HostKeyPolicy{KnownHosts: []string{dir}}.Verifier()
+	if err == nil || !strings.Contains(err.Error(), "read known_hosts "+dir) {
+		t.Fatalf("got %v, want the read error naming %s", err, dir)
+	}
+}
+
+// A line the parser cannot read is skipped — unless it revokes a key. Without
+// that line the key it names would be trusted again, so the file is refused
+// as a whole, the way it was before lines were judged one by one.
+func TestKnownHostsRevokedLineThatCannotBeReadRefusesTheFile(t *testing.T) {
+	key := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	for name, revoked := range map[string]string{
+		"over-long": "@revoked * " + key + " " + strings.Repeat("c", 70*1024),
+		"malformed": "@revoked * not-a-key",
+	} {
+		file := filepath.Join(t.TempDir(), "known_hosts")
+		content := "example.org " + key + "\n" + revoked + "\n"
+		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := HostKeyPolicy{KnownHosts: []string{file}}.Verifier()
+		if err == nil || !strings.Contains(err.Error(), "@revoked") {
+			t.Errorf("%s: got %v, want the file refused for its @revoked line", name, err)
 		}
 	}
-	if len(skipped) != 2 {
-		t.Errorf("skipped %d distinct lines, want 2 (lines 2 and 4): %v", len(skipped), logged)
+	// A revoked line that can be read is the parser's business, as before.
+	file := filepath.Join(t.TempDir(), "known_hosts")
+	if err := os.WriteFile(file, []byte("@revoked * "+key+"\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	// The temp copy must be gone.
-	matches, _ := filepath.Glob(filepath.Join(os.TempDir(), "mux-known_hosts-*"))
-	if len(matches) != 0 {
-		t.Errorf("temporary known_hosts copies left behind: %v", matches)
+	if _, err := (HostKeyPolicy{KnownHosts: []string{file}}).Verifier(); err != nil {
+		t.Errorf("a well-formed @revoked line was refused: %v", err)
+	}
+}
+
+// TestKnownHostsReason: the reason for a skipped line is the same text for
+// both forms of the library's error, and never names the temporary file.
+func TestKnownHostsReason(t *testing.T) {
+	for _, file := range []string{"/tmp/mux-known_hosts-123", `C:\Users\x\AppData\Local\Temp\mux-known_hosts-123`} {
+		for msg, want := range map[string]string{
+			"knownhosts: " + file + ":1: knownhosts: missing host pattern":                            "knownhosts: missing host pattern",
+			"knownhosts: " + file + ": no valid entries, line 1: knownhosts: missing host pattern":    "knownhosts: missing host pattern",
+			"knownhosts: " + file + ": no valid entries, line 1: illegal base64 data at input byte 4": "illegal base64 data at input byte 4",
+			"knownhosts: " + file + ": some future wording":                                           "some future wording",
+			"bufio.Scanner: token too long":                                                           "bufio.Scanner: token too long",
+		} {
+			if got := knownHostsReason(msg, file); got != want {
+				t.Errorf("knownHostsReason(%q) = %q, want %q", msg, got, want)
+			}
+		}
 	}
 }
 
 // TestHostKeyAlgorithms: a host known by its Ed25519 key must negotiate that
-// key although the library's default order lists Ed25519 last and the server
-// also holds an ECDSA key. Pinned keys get the same treatment.
+// key although the library's default order lists Ed25519 after ECDSA and the
+// server also holds an ECDSA key. Pinned keys get the same treatment.
 func TestHostKeyAlgorithms(t *testing.T) {
 	srv := sshtest.New(t)
 	_, keyPEM := sshtest.GenerateKey(t, "")
 
-	// Library default: a key type the server has but known_hosts does not.
-	if algos := ssh.SupportedAlgorithms().HostKeys; algos[len(algos)-1] != ssh.KeyAlgoED25519 {
+	// Library default: the server's ECDSA key, which known_hosts does not
+	// have, is asked for before its Ed25519 key, which known_hosts has.
+	algos := ssh.SupportedAlgorithms().HostKeys
+	if ecdsa, ed := slices.Index(algos, ssh.KeyAlgoECDSA256), slices.Index(algos, ssh.KeyAlgoED25519); ecdsa < 0 || ed < ecdsa {
 		t.Skipf("library default order changed (%v); the scenario no longer applies", algos)
 	}
 
@@ -401,7 +636,6 @@ func TestHostKeyAlgorithms(t *testing.T) {
 	c, err := New(Config{
 		Name: "t", Host: srv.Host, Port: srv.Port, User: srv.User,
 		Key: KeySource{PrivateKey: keyPEM}, HostKey: HostKeyPolicy{KnownHosts: []string{file}},
-		Logf: discardLog,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -418,7 +652,6 @@ func TestHostKeyAlgorithms(t *testing.T) {
 	c2, err := New(Config{
 		Name: "t", Host: "203.0.113.5", Port: 22, User: "x",
 		Key: KeySource{PrivateKey: keyPEM}, HostKey: HostKeyPolicy{KnownHosts: []string{file}},
-		Logf: discardLog,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -466,7 +699,7 @@ func TestClient_KeepaliveTrustsTraffic(t *testing.T) {
 	c, err := New(Config{
 		Name: "t", Host: srv.Host, Port: srv.Port, User: srv.User,
 		Key: KeySource{PrivateKey: keyPEM}, HostKey: HostKeyPolicy{Pinned: srv.AuthorizedKeyLine()},
-		KeepaliveInterval: keepaliveInterval, Logf: discardLog,
+		KeepaliveInterval: keepaliveInterval,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -540,7 +773,6 @@ func TestClient_AgentAuth(t *testing.T) {
 		Name: "t", Host: srv2.Host, Port: srv2.Port, User: "deploy",
 		Key:     KeySource{Auth: AuthAgent},
 		HostKey: HostKeyPolicy{Pinned: srv2.AuthorizedKeyLine()},
-		Logf:    discardLog,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -582,7 +814,7 @@ func TestClient_HandshakeTimeoutThroughDialer(t *testing.T) {
 		Name: "t", Host: "127.0.0.1", Port: ln.Addr().(*net.TCPAddr).Port, User: "x",
 		Key: KeySource{PrivateKey: keyPEM}, HostKey: HostKeyPolicy{Insecure: true},
 		Dialer:  noDeadlineDialer{},
-		Timeout: 300 * time.Millisecond, Logf: discardLog,
+		Timeout: 300 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -629,7 +861,6 @@ func TestClient_DialRefusedKeepsConnection(t *testing.T) {
 	c, err := New(Config{
 		Name: "t", Host: srv.Host, Port: srv.Port, User: srv.User,
 		Key: KeySource{PrivateKey: keyPEM}, HostKey: HostKeyPolicy{Pinned: srv.AuthorizedKeyLine()},
-		Logf: discardLog,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -666,5 +897,57 @@ func TestClient_DialRefusedKeepsConnection(t *testing.T) {
 		if got := IsTransportError(tc.err); got != tc.want {
 			t.Errorf("IsTransportError(%v) = %v, want %v", tc.err, got, tc.want)
 		}
+	}
+}
+
+// A revocation written while mux runs counts at the next handshake — also
+// when the same edit left a @revoked line behind that cannot be read. The
+// files as they were at the start know nothing of it and are not what
+// decides then.
+func TestARevocationAfterTheStartIsNotLostToAnUnreadableOne(t *testing.T) {
+	srv := sshtest.New(t)
+	_, keyPEM := sshtest.GenerateKey(t, "")
+	file := filepath.Join(t.TempDir(), "known_hosts")
+	if err := os.WriteFile(file, []byte(srv.KnownHostsLine()+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(Config{
+		Name: "t", Host: srv.Host, Port: srv.Port, User: srv.User,
+		Key: KeySource{PrivateKey: keyPEM}, HostKey: HostKeyPolicy{KnownHosts: []string{file}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	_, _, key, _, _, err := ssh.ParseKnownHosts([]byte(srv.KnownHostsLine()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	revocation := "@revoked * " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
+	content := srv.KnownHostsLine() + "\n" + revocation + "\n@revoked * not-a-key\n"
+	if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Connect(context.Background()); err == nil || !errors.Is(err, ErrRevocationUnreadable) {
+		t.Fatalf("connect = %v, want the handshake refused for the unreadable @revoked line", err)
+	}
+}
+
+// A revocation of a key type this build cannot use stops nothing any more:
+// it is skipped, and the rest of the file is used.
+func TestARevokedKeyOfAnUnsupportedTypeDoesNotRefuseTheFile(t *testing.T) {
+	key := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	file := filepath.Join(t.TempDir(), "known_hosts")
+	content := "example.org " + key + "\n@revoked * ssh-dss AAAAB3NzaC1kc3MAAACBAJ\n"
+	if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (HostKeyPolicy{KnownHosts: []string{file}}).Verifier(); err != nil {
+		t.Errorf("the file was refused: %v", err)
+	}
+	// What it does not cover: an unreadable revocation of a type in use.
+	if revokesUnsupportedKey("@revoked * ssh-ed25519 broken") || revokesUnsupportedKey("@revoked ssh-dss") {
+		t.Error("a line that is not a DSA revocation was taken for one")
 	}
 }

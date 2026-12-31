@@ -12,6 +12,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 const recraftMaxBody = 512 * 1024 // 512 KB
@@ -79,7 +80,7 @@ func NewRecraft(conn config.Connection, dialer Dialer) (*Recraft, error) {
 
 	return &Recraft{
 		client: &http.Client{
-			Transport: transport,
+			Transport: telemetry.Transport(transport),
 			Timeout:   60 * time.Second,
 		},
 		baseURL: baseURL,
@@ -117,10 +118,12 @@ func (r *Recraft) Tools() []ToolDef {
 				mcp.WithString("path", mcp.Required(), mcp.Description("Path to append to the base URL, e.g. /users/me")),
 			),
 			Handler: r.handleGet,
+			Access:  AccessRead,
 		},
 		{
 			Tool:    mcp.NewTool("post", postOpts...),
 			Handler: r.handlePost,
+			Access:  AccessWrite,
 		},
 	}
 }

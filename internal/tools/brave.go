@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -18,6 +17,8 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 const braveMaxBody = 256 * 1024 // 256 KB
@@ -28,6 +29,8 @@ type rateLimitInfo struct {
 	Remaining int
 	Reset     int64 // unix timestamp
 }
+
+var braveLog = logging.For("brave")
 
 // Brave wraps the Brave Search REST API as MCP tools.
 type Brave struct {
@@ -67,7 +70,7 @@ func NewBrave(conn config.Connection, dialer Dialer) (*Brave, error) {
 	now := time.Now()
 	return &Brave{
 		client: &http.Client{
-			Transport: transport,
+			Transport: telemetry.Transport(transport),
 			Timeout:   30 * time.Second,
 		},
 		baseURL:      baseURL,
@@ -90,6 +93,7 @@ func (b *Brave) Tools() []ToolDef {
 				mcp.WithBoolean("freshness", mcp.Description("Prefer recent results")),
 			),
 			Handler: b.handleWebSearch,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("local_search",
@@ -98,12 +102,14 @@ func (b *Brave) Tools() []ToolDef {
 				mcp.WithNumber("count", mcp.Description("Number of results (default: 5)")),
 			),
 			Handler: b.handleLocalSearch,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("usage",
 				mcp.WithDescription("Show Brave Search usage stats for the current month (client-side counting, resets on mux restart)."),
 			),
 			Handler: b.handleUsage,
+			Access:  AccessRead,
 		},
 	}
 }
@@ -148,7 +154,7 @@ func (b *Brave) trackRequest(resp *http.Response) {
 	b.requestCount.Add(1)
 
 	if resp.StatusCode == http.StatusTooManyRequests {
-		log.Printf("[brave] Rate limited (HTTP 429)")
+		braveLog.Warn("rate limited", "status", resp.StatusCode)
 	}
 }
 

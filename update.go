@@ -2,7 +2,14 @@
 
 package main
 
-import "runtime"
+import (
+	"runtime"
+
+	"github.com/smnhffmnn/mux/internal/logging"
+)
+
+// updateLog is the logger of the self-update (App.SelfUpdate in app.go).
+var updateLog = logging.For("update")
 
 const updateBaseURL = "https://github.com/smnhffmnn/mux/releases/latest/download/"
 

@@ -98,12 +98,12 @@ A tunnel is considered enabled when it has a private key, peer public key, and p
 
 ## Endpoint Resolution and Failover
 
-A hostname `peer_endpoint` is resolved to **all** of its addresses at startup, and the tunnel starts on the preferred one: IPv6 leads only when the local stack actually has a route to it — an AAAA record alone proves nothing about the current network (a v4-only home network still receives AAAA answers, and blindly preferring them would send every handshake to an unreachable address). The resolved candidates are logged at startup (`endpoint ... resolved to ...`).
+A hostname `peer_endpoint` is resolved to **all** of its addresses at startup, and the tunnel starts on the preferred one: IPv6 leads only when the local stack actually has a route to it — an AAAA record alone proves nothing about the current network (a v4-only home network still receives AAAA answers, and blindly preferring them would send every handshake to an unreachable address). The resolved candidates are in the log at level `debug` (`endpoint resolved`, with the list as `candidates`; `[log.levels] wireguard = "debug"` shows them without the rest).
 
 The remaining addresses stay available as failover targets, via two complementary signals:
 
-- **Failing traffic:** packets go out, nothing comes back, no handshake completes for ~15 seconds — the peer switches to the next routable candidate, re-resolving DNS after the list wraps around. Each switch is logged (`traffic failing via ... — switching endpoint to ...`), and a failing endpoint without an alternative is logged too.
-- **Lost route:** failed sends produce no traffic signal at all (the OS rejects them locally), so when the current address has no local route anymore — roaming from a dual-stack into a v4-only network — the tunnel switches to a routable candidate directly (`no route to ... — switching endpoint to ...`).
+- **Failing traffic:** packets go out, nothing comes back, no handshake completes for ~15 seconds — the peer switches to the next routable candidate, re-resolving DNS after the list wraps around. Each switch is logged (`switching endpoint reason="traffic failing" from=… to=…`), and a failing endpoint without an alternative is logged too (`traffic failing, no alternative endpoint to switch to`).
+- **Lost route:** failed sends produce no traffic signal at all (the OS rejects them locally), so when the current address has no local route anymore — roaming from a dual-stack into a v4-only network — the tunnel switches to a routable candidate directly (`switching endpoint reason="no route" from=… to=…`).
 
 An idle tunnel on a reachable address is never rotated (WireGuard handshakes lazily, so silence is not failure — with the default 25s keepalive this holds; see the `keepalive` field note).
 

@@ -5,7 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/netip"
 	"strconv"
@@ -18,6 +18,7 @@ import (
 	"golang.zx2c4.com/wireguard/tun/netstack"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
 )
 
 // WGTunnel represents a userspace WireGuard tunnel backed by gVisor netstack.
@@ -69,7 +70,7 @@ func New(cfg config.TunnelConfig) (*WGTunnel, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve endpoint %q: %w", cfg.PeerEndpoint, err)
 	}
-	log.Printf("[wg] Tunnel %q: endpoint %s resolved to %s", cfg.Name, cfg.PeerEndpoint, strings.Join(candidates, ", "))
+	logger.Debug("endpoint resolved", "tunnel", cfg.Name, "endpoint", cfg.PeerEndpoint, "candidates", candidates)
 
 	// Create virtual TUN + userspace TCP/IP stack
 	tunDev, tnet, err := netstack.CreateNetTUN(
@@ -82,7 +83,7 @@ func New(cfg config.TunnelConfig) (*WGTunnel, error) {
 	}
 
 	// Create WireGuard device
-	dev := device.NewDevice(tunDev, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "wg"))
+	dev := device.NewDevice(tunDev, conn.NewDefaultBind(), deviceLogger(cfg.Name))
 
 	pubHex, err := keyToHex(cfg.PeerPublicKey)
 	if err != nil {
@@ -108,7 +109,8 @@ func New(cfg config.TunnelConfig) (*WGTunnel, error) {
 	}
 
 	if ka := time.Duration(cfg.KeepAlive) * time.Second; ka > 0 && ka <= failStreakLimit*watchdogInterval {
-		log.Printf("[wg] Tunnel %q: keepalive %ds is within the failover window (%s) — a healthy idle tunnel may be rotated spuriously, use a larger interval", cfg.Name, cfg.KeepAlive, failStreakLimit*watchdogInterval)
+		logger.Warn("keepalive is within the failover window, a healthy idle tunnel may be rotated spuriously, use a larger interval",
+			"tunnel", cfg.Name, "keepalive", ka, "failover_window", failStreakLimit*watchdogInterval)
 	}
 
 	t := &WGTunnel{
@@ -122,6 +124,35 @@ func New(cfg config.TunnelConfig) (*WGTunnel, error) {
 	}
 	go t.watchdog()
 	return t, nil
+}
+
+// deviceLogger is the logger wireguard-go gets for the device of a tunnel:
+// its errors become warnings in this package's log, what it reports at
+// its verbose level becomes debug records.
+//
+// The library's own logger (device.NewLogger) prints to stdout. In a stdio
+// instance stdout carries the MCP protocol, so a line there corrupts the
+// stream; in every instance it bypasses the log. Both functions are set — the
+// device calls them without checking for nil.
+func deviceLogger(tunnel string) *device.Logger {
+	return &device.Logger{
+		Verbosef: func(format string, args ...any) {
+			// The device reports every handshake and keepalive here; do
+			// not format what nobody records.
+			if !logger.Enabled(context.Background(), slog.LevelDebug) {
+				return
+			}
+			logger.Debug("wireguard device", "tunnel", tunnel, "detail", fmt.Sprintf(format, args...))
+		},
+		Errorf: func(format string, args ...any) {
+			// The device calls this for every handshake and every packet
+			// it could not send — a laptop that is offline produces them
+			// by the minute, and nobody has to act on one. What needs
+			// someone is a tunnel that stays down, and that is reported
+			// where the tunnel is watched.
+			logger.Warn("wireguard device error", "tunnel", tunnel, "detail", fmt.Sprintf(format, args...))
+		},
+	}
 }
 
 // Name returns the tunnel name.
@@ -226,7 +257,7 @@ func (t *WGTunnel) rotateEndpoint(noAltLogged *bool) {
 		fresh, err := resolveEndpointCandidates(t.endpoint)
 		switch {
 		case err != nil:
-			log.Printf("[wg] Tunnel %q: re-resolve of %s failed, keeping cached candidates: %v", t.name, t.endpoint, err)
+			logger.Warn("endpoint re-resolve failed, keeping cached candidates", "tunnel", t.name, "endpoint", t.endpoint, logging.Err(err))
 		case len(fresh) > 0:
 			t.candidates = fresh
 		}
@@ -239,14 +270,14 @@ func (t *WGTunnel) rotateEndpoint(noAltLogged *bool) {
 		// address is the only routable one). Say so once per failure episode
 		// — a silent watchdog would hide exactly the diagnosis it exists for.
 		if !*noAltLogged {
-			log.Printf("[wg] Tunnel %q: traffic failing via %s — no alternative endpoint to switch to", t.name, from)
+			logger.Warn("traffic failing, no alternative endpoint to switch to", "tunnel", t.name, "endpoint", from)
 			*noAltLogged = true
 		}
 		return
 	}
 
 	t.current = next
-	log.Printf("[wg] Tunnel %q: traffic failing via %s — switching endpoint to %s", t.name, from, to)
+	logger.Info("switching endpoint", "tunnel", t.name, "reason", "traffic failing", "from", from, "to", to)
 	t.setPeerEndpoint(to)
 }
 
@@ -264,7 +295,7 @@ func (t *WGTunnel) checkRoute() {
 	if i == t.current {
 		return
 	}
-	log.Printf("[wg] Tunnel %q: no route to %s — switching endpoint to %s", t.name, cur, t.candidates[i])
+	logger.Info("switching endpoint", "tunnel", t.name, "reason", "no route", "from", cur, "to", t.candidates[i])
 	t.current = i
 	t.setPeerEndpoint(t.candidates[i])
 }
@@ -286,7 +317,7 @@ func nextRoutableIndex(candidates []string, start int, routable func(string) boo
 func (t *WGTunnel) setPeerEndpoint(endpoint string) {
 	conf := fmt.Sprintf("public_key=%s\nupdate_only=true\nendpoint=%s\n", t.peerPubHex, endpoint)
 	if err := t.dev.IpcSet(conf); err != nil {
-		log.Printf("[wg] Tunnel %q: endpoint switch failed: %v", t.name, err)
+		logger.Warn("endpoint switch failed", "tunnel", t.name, "to", endpoint, logging.Err(err))
 	}
 }
 
@@ -483,7 +514,8 @@ func parseDNS(tunnelName, dns string) []netip.Addr {
 		}
 		a, err := netip.ParseAddr(d)
 		if err != nil {
-			log.Printf("[wg] Tunnel %q: ignoring non-IP DNS entry %q (split-DNS routing domain — scoping is implicit in mux, the tunnel resolver only serves this tunnel's connections)", tunnelName, d)
+			logger.Warn("ignoring non-IP DNS entry, a split-DNS routing domain is implicit in mux: the tunnel resolver only serves this tunnel's connections",
+				"tunnel", tunnelName, "entry", d)
 			continue
 		}
 		out = append(out, a)

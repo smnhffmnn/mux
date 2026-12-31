@@ -37,14 +37,17 @@ func validHeaderValue(s string) bool {
 // invalid header names, or unsafe values. An empty input yields a nil map.
 func ParseHeaderLines(s string) (map[string]string, error) {
 	var headers map[string]string
-	for _, line := range strings.Split(s, "\n") {
+	for i, line := range strings.Split(s, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
 		name, value, found := strings.Cut(line, ":")
 		if !found {
-			return nil, fmt.Errorf("invalid header line %q: expected \"Name: Value\"", line)
+			// The line is named by its number, not quoted: without a
+			// colon there is no telling its name from its value, and the
+			// value of a header is as often as not a credential.
+			return nil, fmt.Errorf("invalid header in line %d: expected \"Name: Value\"", i+1)
 		}
 		name = strings.TrimSpace(name)
 		value = strings.TrimSpace(value)

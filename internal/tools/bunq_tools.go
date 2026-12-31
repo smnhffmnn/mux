@@ -15,6 +15,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // The tools of the bunq type and the shapes they return. Reading tools
@@ -29,9 +30,9 @@ func (b *Bunq) Tools() []ToolDef {
 			Tool: mcp.NewTool("list_accounts",
 				mcp.WithDescription("List the accounts the API key sees — id, type (bank, savings, joint, …), description, IBAN, balance, currency, status — and the user they belong to. Every other tool takes account_id from here."),
 				mcp.WithBoolean("include_closed", mcp.Description("Also list accounts that are not ACTIVE (default: false)")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: b.handleListAccounts,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("list_payments",
@@ -41,18 +42,18 @@ func (b *Bunq) Tools() []ToolDef {
 				mcp.WithString("older_id", mcp.Description("Continue towards the past from this id (the older_id of the previous result)")),
 				mcp.WithString("newer_id", mcp.Description("Continue towards the present from this id (the newer_id of the previous result)")),
 				mcp.WithString("since", mcp.Description("YYYY-MM-DD: page back until payments older than this day (max 20 pages of count, paced to bunq's limit); the result says whether the day was reached and where to continue")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: b.handleListPayments,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("get_payment",
 				mcp.WithDescription("One payment in full as bunq returns it (counterparty, addresses, geolocation, batch and schedule references, fee)."),
 				mcp.WithNumber("account_id", mcp.Required(), mcp.Description("Account id")),
 				mcp.WithNumber("payment_id", mcp.Required(), mcp.Description("Payment id from list_payments")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: b.handleGetPayment,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("list_events",
@@ -62,9 +63,9 @@ func (b *Bunq) Tools() []ToolDef {
 				mcp.WithString("older_id", mcp.Description("Continue towards the past from this id")),
 				mcp.WithString("newer_id", mcp.Description("Continue towards the present from this id")),
 				mcp.WithString("status", mcp.Description("Only events with this status, e.g. FINALIZED or AWAITING_REPLY")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: b.handleListEvents,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("list_draft_payments",
@@ -73,9 +74,9 @@ func (b *Bunq) Tools() []ToolDef {
 				mcp.WithNumber("count", mcp.Description("Drafts per page (default 50, max 200)")),
 				mcp.WithString("older_id", mcp.Description("Continue towards the past from this id")),
 				mcp.WithString("newer_id", mcp.Description("Continue towards the present from this id")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: b.handleListDrafts,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("export_statement",
@@ -86,18 +87,20 @@ func (b *Bunq) Tools() []ToolDef {
 				mcp.WithString("format", mcp.Description("CSV (default), MT940 or PDF"), mcp.Enum("CSV", "MT940", "PDF")),
 				mcp.WithString("regional_format", mcp.Description("Number and date format of a CSV: EUROPEAN (default; semicolons, comma decimals) or UK_US"), mcp.Enum("EUROPEAN", "UK_US")),
 				mcp.WithString("output_file", mcp.Description("Save the statement instead of returning it inline: \"blob\" for a blob you fetch from mux, or an absolute path (supports ~) where you and mux share a disk")),
-				// No read-only hint: bunq keeps a record of every export.
 			),
 			Handler: b.handleExportStatement,
+			// A write although nothing moves: bunq keeps a record of every
+			// export.
+			Access: AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("api_get",
 				mcp.WithDescription("Raw GET against the bunq API — any /v1/… path including the query string, under the session of the API key (cards, request inquiries, scheduled payments, the user object, …). {user} in the path stands for the user id. The JSON comes back as bunq sends it. Paths are written plain (no percent-encoding, no . or .. segments)."),
 				mcp.WithString("path", mcp.Required(), mcp.Description("Path starting with /v1/, {user} allowed for the user id, query string allowed")),
 				mcp.WithString("output_file", mcp.Description("Save the response instead of returning it inline: \"blob\" or an absolute path")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: b.handleAPIGet,
+			Access:  AccessRead,
 		},
 	}
 	if b.readOnly {
@@ -115,6 +118,7 @@ func (b *Bunq) Tools() []ToolDef {
 				mcp.WithString("currency", mcp.Description("ISO currency (default EUR)")),
 			),
 			Handler: b.handleCreateDraft,
+			Access:  AccessWrite,
 		},
 		ToolDef{
 			Tool: mcp.NewTool("api_request",
@@ -125,6 +129,7 @@ func (b *Bunq) Tools() []ToolDef {
 				mcp.WithDestructiveHintAnnotation(true),
 			),
 			Handler: b.handleAPIRequest,
+			Access:  AccessWrite,
 		},
 	)
 }
@@ -663,6 +668,7 @@ func (b *Bunq) handleListPayments(ctx context.Context, req mcp.CallToolRequest) 
 		case partial != nil:
 			result["note"] = fmt.Sprintf("page %d failed (%v) — the %d pages before it are returned; continue with older_id", pages+1, partial, pages)
 		case !reached:
+			telemetry.Truncated(ctx, fmt.Sprintf("payments after %d pages", pages))
 			result["note"] = fmt.Sprintf("stopped after %d pages before reaching %s — continue with older_id", pages, since.Format("2006-01-02"))
 		}
 	}
@@ -812,7 +818,7 @@ func (b *Bunq) handleExportStatement(ctx context.Context, req mcp.CallToolReques
 		outputFile = blobOutputSentinel
 	}
 	if outputFile != "" {
-		if _, err := validateOutputFile(outputFile); err != nil {
+		if _, err := validateOutputFile(ctx, outputFile); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 	}
@@ -905,6 +911,7 @@ func (b *Bunq) handleExportStatement(ctx context.Context, req mcp.CallToolReques
 	}
 	text := note + "\n\n"
 	if len(data) > bunqAPIInlineMax {
+		telemetry.Truncated(ctx, fmt.Sprintf("statement content at %d bytes", bunqAPIInlineMax))
 		text += string(data[:bunqAPIInlineMax]) + fmt.Sprintf("\n\n[truncated at %d bytes — pass output_file to get the whole statement]", bunqAPIInlineMax)
 	} else {
 		text += string(data)
@@ -1065,14 +1072,24 @@ func bunqWriteAllowed(path string) (string, bool) {
 	return last, bunqWritableResources[last]
 }
 
+// bunqAPIPathRefused is the result for a path bunqAPIPath did not take. The
+// pass-through is confined to plain paths under /v1/, so a path outside that
+// is refused by rule; a call without a path is merely missing an argument.
+func bunqAPIPathRefused(ctx context.Context, raw string, err error) *mcp.CallToolResult {
+	if strings.TrimSpace(raw) == "" {
+		return mcp.NewToolResultError(err.Error())
+	}
+	return telemetry.Refuse(ctx, telemetry.RefusedPolicy, err.Error())
+}
+
 func (b *Bunq) handleAPIGet(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	path, err := bunqAPIPath(req.GetString("path", ""))
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return bunqAPIPathRefused(ctx, req.GetString("path", ""), err), nil
 	}
 	outputFile := strings.TrimSpace(req.GetString("output_file", ""))
 	if outputFile != "" {
-		if _, err := validateOutputFile(outputFile); err != nil {
+		if _, err := validateOutputFile(ctx, outputFile); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 	}
@@ -1125,11 +1142,11 @@ func (b *Bunq) handleAPIRequest(ctx context.Context, req mcp.CallToolRequest) (*
 	}
 	path, err := bunqAPIPath(req.GetString("path", ""))
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return bunqAPIPathRefused(ctx, req.GetString("path", ""), err), nil
 	}
 	resource, ok := bunqWriteAllowed(path)
 	if !ok {
-		return mcp.NewToolResultError(fmt.Sprintf("%s %s is refused: %q is not a resource this connection writes — only draft-payment (POST), note-text, note-attachment, customer-statement, export-annual-overview and export-rib are; a transfer goes through create_draft_payment and the owner's acceptance in the app", method, path, resource)), nil
+		return telemetry.Refuse(ctx, telemetry.RefusedPolicy, fmt.Sprintf("%s %s is refused: %q is not a resource this connection writes — only draft-payment (POST), note-text, note-attachment, customer-statement, export-annual-overview and export-rib are; a transfer goes through create_draft_payment and the owner's acceptance in the app", method, path, resource)), nil
 	}
 	var body []byte
 	if raw := strings.TrimSpace(req.GetString("body", "")); raw != "" {
@@ -1142,7 +1159,7 @@ func (b *Bunq) handleAPIRequest(ctx context.Context, req mcp.CallToolRequest) (*
 	}
 	if resource == "draft-payment" {
 		if err := bunqDraftWriteRule(method, path, body); err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return telemetry.Refuse(ctx, telemetry.RefusedPolicy, err.Error()), nil
 		}
 	}
 	resp, err := b.callRaw(ctx, method, path, body)

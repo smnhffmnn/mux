@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -25,6 +24,8 @@ import (
 	"time"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // The bunq connection type puts a bunq account (personal or business) behind
@@ -134,6 +135,8 @@ type bunqAPIContext struct {
 	DisplayName       string    `json:"display_name,omitempty"`
 }
 
+var bunqLog = logging.For("bunq")
+
 // Bunq wraps a bunq account as MCP tools.
 type Bunq struct {
 	name      string
@@ -183,7 +186,7 @@ func NewBunq(conn config.Connection, dialer Dialer) (*Bunq, error) {
 		readOnly:  conn.ReadOnly,
 		sandbox:   config.BunqSandbox(conn),
 		userAgent: "mux bunq connection",
-		client:    &http.Client{Transport: transport, Timeout: bunqRequestTimeout},
+		client:    &http.Client{Transport: telemetry.Transport(transport), Timeout: bunqRequestTimeout},
 		secrets:   configSecretStore{},
 		keyPEM:    conn.PrivateKey,
 		now:       time.Now,
@@ -322,7 +325,7 @@ func (b *Bunq) loadKey() error {
 		return fmt.Errorf("bunq: store the RSA key as %s-private-key: %w", b.name, err)
 	}
 	b.key = k
-	log.Printf("[bunq] %s: generated a new RSA key (%d bit), stored as %s-private-key", b.name, bunqKeyBits, b.name)
+	bunqLog.Info("generated a new RSA key", "connection", b.name, "bits", bunqKeyBits, "key", b.name+"-private-key")
 	return nil
 }
 
@@ -339,7 +342,7 @@ func (b *Bunq) loadContext() {
 	}
 	var c bunqAPIContext
 	if err := json.Unmarshal([]byte(v), &c); err != nil {
-		log.Printf("[bunq] %s: stored API context does not parse (%v) — starting over", b.name, err)
+		bunqLog.Warn("stored API context does not parse, starting over", "connection", b.name, logging.Err(err))
 		return
 	}
 	_, fp, err := bunqPublicKeyPEM(b.key)
@@ -347,13 +350,13 @@ func (b *Bunq) loadContext() {
 		return
 	}
 	if c.Host != b.baseURL || c.KeyFingerprint != fp {
-		log.Printf("[bunq] %s: stored API context belongs to another host or RSA key — starting over", b.name)
+		bunqLog.Warn("stored API context belongs to another host or RSA key, starting over", "connection", b.name)
 		return
 	}
 	if c.APIKeySum != bunqAPIKeySum(b.apiKey) {
 		// Another API key: the installation (RSA key) stays, device and
 		// session belonged to the old key and are dropped.
-		log.Printf("[bunq] %s: the API key changed — registering a new device under the existing installation", b.name)
+		bunqLog.Info("the API key changed, registering a new device under the existing installation", "connection", b.name)
 		c.APIKeySum, c.DeviceID = "", 0
 		c.SessionToken, c.SessionExpires, c.SessionTimeout = "", time.Time{}, 0
 		c.UserID, c.UserType, c.DisplayName = 0, "", ""
@@ -418,7 +421,7 @@ func (b *Bunq) ensureSession(ctx context.Context) (string, int64, error) {
 		// bunq no longer accepts the installation (revoked key, deleted
 		// device): register again — once. An IP or API-key refusal is not
 		// that case and is reported as it is.
-		log.Printf("[bunq] %s: refused (%v) — registering the installation again", b.name, err)
+		bunqLog.WarnContext(ctx, "installation refused, registering it again", "connection", b.name, logging.Err(err))
 		b.api = bunqAPIContext{}
 		err = b.signIn(ctx)
 	}
@@ -483,7 +486,7 @@ func (b *Bunq) install(ctx context.Context) error {
 	}
 	_ = env.decode("ServerPublicKey", &srv)
 	b.api = bunqAPIContext{Host: b.baseURL, KeyFingerprint: fp, InstallationToken: tok.Token, ServerPublicKey: srv.ServerPublicKey}
-	log.Printf("[bunq] %s: installation registered at %s", b.name, b.baseURL)
+	bunqLog.InfoContext(ctx, "installation registered", "connection", b.name, "url", b.baseURL)
 	return b.saveContext()
 }
 
@@ -504,7 +507,7 @@ func (b *Bunq) registerDevice(ctx context.Context) error {
 	_ = env.decode("Id", &id)
 	b.api.DeviceID = id.ID
 	b.api.APIKeySum = bunqAPIKeySum(b.apiKey)
-	log.Printf("[bunq] %s: device registered at %s (device %d)", b.name, b.baseURL, id.ID)
+	bunqLog.InfoContext(ctx, "device registered", "connection", b.name, "url", b.baseURL, "device", id.ID)
 	return b.saveContext()
 }
 

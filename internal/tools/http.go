@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
 	"strings"
@@ -15,9 +14,15 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 const maxResponseBody = 100 * 1024 // 100 KB
+
+// httpLog is also the logger of what the HTTP-based types share (uploads in
+// multipart.go).
+var httpLog = logging.For("http")
 
 // HTTP wraps an HTTP API as MCP tools.
 type HTTP struct {
@@ -47,7 +52,7 @@ func NewHTTP(conn config.Connection, dialer Dialer) (*HTTP, error) {
 	baseURL := strings.TrimRight(conn.URL, "/")
 
 	if conn.InsecureSkipVerify {
-		log.Printf("[http] %q: TLS certificates are not verified (insecure_skip_verify)", conn.Name)
+		httpLog.Warn("TLS certificates are not verified (insecure_skip_verify)", "connection", conn.Name)
 	}
 	transport := &http.Transport{
 		ResponseHeaderTimeout: 30 * time.Second,
@@ -61,7 +66,7 @@ func NewHTTP(conn config.Connection, dialer Dialer) (*HTTP, error) {
 
 	h := &HTTP{
 		client: &http.Client{
-			Transport: transport,
+			Transport: telemetry.Transport(transport),
 			Timeout:   30 * time.Second,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 10 {
@@ -195,6 +200,7 @@ func (h *HTTP) Tools() []ToolDef {
 				),
 			),
 			Handler: h.handleGet,
+			Access:  AccessRead,
 		},
 	}
 
@@ -225,6 +231,9 @@ func (h *HTTP) Tools() []ToolDef {
 		tools = append(tools, ToolDef{
 			Tool:    mcp.NewTool("request", opts...),
 			Handler: h.handleRequest,
+			// Every method the tool accepts changes something; a read goes
+			// through get.
+			Access: AccessWrite,
 		})
 	}
 
@@ -269,7 +278,7 @@ func (h *HTTP) doRequest(ctx context.Context, method string, req mcp.CallToolReq
 	// race); this is only the early exit. It runs before newBodyRequest opens
 	// the upload file, so the early return leaks no file handle.
 	if outputFile := req.GetString("output_file", ""); outputFile != "" {
-		if _, err := validateOutputFile(outputFile); err != nil {
+		if _, err := validateOutputFile(ctx, outputFile); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 	}

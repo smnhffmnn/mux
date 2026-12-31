@@ -9,6 +9,8 @@
   import ConnectionCard from './lib/components/ConnectionCard.svelte'
   import AddConnectionModal from './lib/components/AddConnectionModal.svelte'
   import AddTunnelModal from './lib/components/AddTunnelModal.svelte'
+  import ActivityView from './lib/components/ActivityView.svelte'
+  import LogView from './lib/components/LogView.svelte'
 
   let showAddModal = $state(false)
   let showAddTunnelModal = $state(false)
@@ -92,6 +94,8 @@
     { id: 'connections' as const, label: 'Connections', icon: '⬡' },
     { id: 'tunnels' as const, label: 'Tunnels', icon: '◈' },
     { id: 'provisioning' as const, label: 'Provisioning', icon: '⟐' },
+    { id: 'activity' as const, label: 'Activity', icon: '◉' },
+    { id: 'log' as const, label: 'Log', icon: '≡' },
     { id: 'about' as const, label: 'About', icon: '◎' },
   ]
 </script>
@@ -106,6 +110,7 @@
         <button
           class="nav-item"
           class:active={$activeView === item.id}
+          aria-current={$activeView === item.id ? 'page' : undefined}
           onclick={() => ($activeView = item.id)}
         >
           <span class="nav-icon">{item.icon}</span>
@@ -183,6 +188,12 @@
 
       {:else if $activeView === 'provisioning'}
         <ProvisioningSection provisioning={$pageData.provisioning} onSync={refreshData} />
+
+      {:else if $activeView === 'activity'}
+        <ActivityView />
+
+      {:else if $activeView === 'log'}
+        <LogView />
 
       {:else if $activeView === 'about'}
         <div class="section">

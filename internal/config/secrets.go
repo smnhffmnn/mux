@@ -1,8 +1,8 @@
 package config
 
 import (
+	"errors"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -10,6 +10,20 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/zalando/go-keyring"
+
+	"github.com/smnhffmnn/mux/internal/logging"
+)
+
+// secretsLog is the logger of the secret stores. A record names a secret by
+// its key and never carries a value.
+var secretsLog = logging.For("secrets")
+
+// The stores a secret can live in, as the "store" attribute of a record names
+// them. A lookup tries them in this order.
+const (
+	storeVault   = "vault"
+	storeKeyring = "keyring"
+	storeFile    = "file"
 )
 
 // SecretVault is the interface that the vault package satisfies.
@@ -81,7 +95,7 @@ func getSecret(key string) (string, error) {
 	// Try vault first
 	if v != nil && v.IsUnlocked() {
 		if val, err := v.GetSecret(key); err == nil {
-			log.Printf("[secrets] Resolved %q from vault", key)
+			secretsLog.Debug("secret resolved", "key", key, "store", storeVault)
 			return val, nil
 		}
 		// Secret not in vault — fall through to legacy stores only if not exclusive
@@ -95,13 +109,13 @@ func getSecret(key string) (string, error) {
 	if !skipKeyring.Load() {
 		v, err := keyring.Get(ServiceName, key)
 		if err == nil {
-			log.Printf("[secrets] Resolved %q from keyring", key)
+			secretsLog.Debug("secret resolved", "key", key, "store", storeKeyring)
 			return v, nil
 		}
 		// "Not found" is not broken — the key just doesn't exist in keyring.
 		// Only mark broken for systemic errors (no provider, D-Bus failure, etc.)
 		if !isKeyNotFound(err) {
-			log.Printf("[secrets] Keyring unavailable (%v), using file fallback", err)
+			secretsLog.Warn("keyring unavailable, using file fallback", logging.Err(err))
 			skipKeyring.Store(true)
 		}
 	}
@@ -110,7 +124,7 @@ func getSecret(key string) (string, error) {
 	// been written during a previous session where keyring was broken)
 	val, err := fileGet(key)
 	if err == nil {
-		log.Printf("[secrets] Resolved %q from file (%s)", key, secretsFilePath())
+		secretsLog.Debug("secret resolved", "key", key, "store", storeFile, "path", secretsFilePath())
 	}
 	return val, err
 }
@@ -118,6 +132,9 @@ func getSecret(key string) (string, error) {
 // setSecret stores a secret. If vault is unlocked, writes to vault.
 // In exclusive mode, refuses to write when the vault is sealed — never
 // falls through to plaintext stores when the user opted for encryption only.
+//
+// A successful write is logged once, with the store a lookup will resolve the
+// secret from: the vault, else the keyring, else the file.
 func setSecret(key, value string) error {
 	v := getActiveVault()
 	exclusive := vaultExclusive.Load()
@@ -126,7 +143,7 @@ func setSecret(key, value string) error {
 	vaultOK := false
 	if v != nil && v.IsUnlocked() {
 		if err := v.SetSecret(key, value); err != nil {
-			log.Printf("[secrets] Vault write failed for %q: %v (falling through to keyring/file)", key, err)
+			secretsLog.Warn("vault write failed, falling back to keyring or file", "key", key, logging.Err(err))
 		} else {
 			vaultOK = true
 		}
@@ -135,6 +152,7 @@ func setSecret(key, value string) error {
 	// In exclusive mode, secrets must only exist in the vault
 	if exclusive {
 		if vaultOK {
+			secretsLog.Info("secret stored", "key", key, "store", storeVault)
 			return nil
 		}
 		// Vault is sealed or unavailable — refuse to write to plaintext stores
@@ -144,24 +162,43 @@ func setSecret(key, value string) error {
 		return fmt.Errorf("vault is sealed; call vault_unlock before storing secrets (exclusive mode)")
 	}
 
+	store := storeFile
 	if !skipKeyring.Load() {
 		err := keyring.Set(ServiceName, key, value)
 		if err != nil && !isKeyNotFound(err) {
-			log.Printf("[secrets] Keyring unavailable (%v), using file fallback", err)
+			secretsLog.Warn("keyring unavailable, using file fallback", logging.Err(err))
 			skipKeyring.Store(true)
 		}
+		if err == nil {
+			store = storeKeyring
+		}
+	}
+	if vaultOK {
+		store = storeVault
 	}
 
 	// Always write to file — ensures secrets survive keyring loss
-	return fileSet(key, value)
+	if err := fileSet(key, value); err != nil {
+		return err
+	}
+	secretsLog.Info("secret stored", "key", key, "store", store)
+	return nil
 }
 
 // deleteSecret removes a secret from vault, keyring, and file store.
+//
+// A successful delete is logged once, with the first store that held the
+// secret; a key no store held is not logged.
 func deleteSecret(key string) error {
+	// removedFrom is the first store the secret was actually removed from.
+	removedFrom := ""
+
 	// Delete from vault if available
 	if v := getActiveVault(); v != nil && v.IsUnlocked() {
 		if err := v.DeleteSecret(key); err != nil {
-			log.Printf("[secrets] Vault delete failed for %q: %v", key, err)
+			secretsLog.Warn("vault delete failed", "key", key, logging.Err(err))
+		} else {
+			removedFrom = storeVault
 		}
 	}
 
@@ -173,13 +210,22 @@ func deleteSecret(key string) error {
 		if keyringErr != nil && !isKeyNotFound(keyringErr) {
 			skipKeyring.Store(true)
 		}
+		if keyringErr == nil && removedFrom == "" {
+			removedFrom = storeKeyring
+		}
 	}
 
 	fileErr = fileDelete(key)
+	if fileErr == nil && removedFrom == "" {
+		removedFrom = storeFile
+	}
 
 	// Success if either succeeded (or key didn't exist)
 	if keyringErr != nil && !isKeyNotFound(keyringErr) && fileErr != nil {
 		return fmt.Errorf("delete from keyring: %w; delete from file: %v", keyringErr, fileErr)
+	}
+	if removedFrom != "" {
+		secretsLog.Info("secret deleted", "key", key, "store", removedFrom)
 	}
 	return nil
 }
@@ -231,7 +277,14 @@ func loadSecretsFile() *secretsFile {
 		return sf
 	}
 	if _, err := toml.DecodeFile(path, sf); err != nil {
-		log.Printf("[secrets] Warning: could not read %s: %v", path, err)
+		// A parse error quotes the text it stumbled over, and in this file
+		// that text can be part of a secret: log where it is, not what it says.
+		var parseErr toml.ParseError
+		if errors.As(err, &parseErr) {
+			secretsLog.Warn("could not read the secrets file", "path", path, "line", parseErr.Position.Line)
+		} else {
+			secretsLog.Warn("could not read the secrets file", "path", path, logging.Err(err))
+		}
 		return &secretsFile{Secrets: make(map[string]string)}
 	}
 	if sf.Secrets == nil {

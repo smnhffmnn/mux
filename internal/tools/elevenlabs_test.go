@@ -11,7 +11,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/smnhffmnn/mux/internal/activity"
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 func newTestElevenLabs(t *testing.T, url string) *ElevenLabs {
@@ -422,4 +424,31 @@ func TestElevenLabs_RedirectToOtherHostDropsAPIKey(t *testing.T) {
 	if gotKey != "" {
 		t.Errorf("API key leaked to the redirect target: %q", gotKey)
 	}
+}
+
+func TestElevenLabs_AccessAndRecord(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Error("the generation was requested")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"voices":[]}`))
+	}))
+	defer srv.Close()
+	tools := newTestElevenLabs(t, srv.URL).Tools()
+	requireAccess(t, tools, "post")
+
+	res, rec := recordToolCall(t, toolNamed(t, tools, "get"), map[string]any{"path": "/v1/voices"})
+	if res.IsError || rec.Access != activity.AccessRead {
+		t.Errorf("get: %q, access %q", resultText(t, res), rec.Access)
+	}
+	requireHTTPOperation(t, rec, http.MethodGet, http.StatusOK)
+
+	// Audio is not written into mux's state directory, and no credits are
+	// spent finding that out.
+	state := useTestStateDir(t)
+	res, rec = recordToolCall(t, toolNamed(t, tools, "post"), map[string]any{
+		"path": "/v1/text-to-speech/v", "body": `{"text":"hi"}`, "output_file": filepath.Join(state, "speech.mp3"),
+	})
+	requireRefused(t, res, rec, telemetry.RefusedPath)
 }

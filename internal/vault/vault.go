@@ -5,11 +5,15 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
-	"log"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/smnhffmnn/mux/internal/logging"
 )
+
+// logger is the diagnostic log of the vault.
+var logger = logging.For("vault")
 
 // State represents the vault lifecycle.
 type State string
@@ -179,7 +183,7 @@ func (v *Vault) Init(passphrase string) error {
 	v.startTimer()
 	// No onUnlock callback here: a freshly initialized vault has no secrets,
 	// so retrying connections would be pointless.
-	log.Printf("[vault] Initialized and unlocked")
+	logger.Info("initialized and unlocked")
 	return nil
 }
 
@@ -227,7 +231,7 @@ func (v *Vault) UnlockWithPassphrase(passphrase string) error {
 	v.startTimer()
 	cb := v.onUnlock
 	v.mu.Unlock()
-	log.Printf("[vault] Unlocked via passphrase")
+	logger.Info("unlocked", "method", "passphrase")
 	if cb != nil {
 		go cb()
 	}
@@ -277,7 +281,7 @@ func (v *Vault) UnlockWithAuthKey() error {
 	v.startTimer()
 	cb := v.onUnlock
 	v.mu.Unlock()
-	log.Printf("[vault] Unlocked via auth key (WebAuthn)")
+	logger.Info("unlocked", "method", "webauthn-auth-key")
 	if cb != nil {
 		go cb()
 	}
@@ -297,7 +301,7 @@ func (v *Vault) lockInternal() {
 		v.dek = nil
 		v.sessionToken.Store("") // invalidate session token on lock
 		v.sessionTokenAt.Store(0)
-		log.Printf("[vault] Locked")
+		logger.Info("locked")
 	}
 	v.stopTimer()
 }
@@ -510,7 +514,7 @@ func (v *Vault) timerLoop(stop chan struct{}) {
 				if cb != nil {
 					cb()
 				}
-				log.Printf("[vault] Auto-locked after %v of inactivity", v.inactivityTimeout)
+				logger.Info("auto-locked after inactivity", "timeout", v.inactivityTimeout)
 				return
 			}
 			v.mu.Unlock()

@@ -3,11 +3,14 @@ package vault
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
+
+	"github.com/smnhffmnn/mux/internal/logging"
 )
 
 // Notifier sends approval requests to the user.
@@ -62,7 +65,7 @@ func (n *DiscordWebhookNotifier) SendApprovalRequest(req ApprovalRequest, approv
 
 	resp, err := n.client.Post(n.WebhookURL, "application/json", bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("send discord webhook: %w", err)
+		return fmt.Errorf("send discord webhook: %w", withoutURL(err))
 	}
 	defer resp.Body.Close()
 
@@ -70,7 +73,7 @@ func (n *DiscordWebhookNotifier) SendApprovalRequest(req ApprovalRequest, approv
 		return fmt.Errorf("discord webhook returned %d", resp.StatusCode)
 	}
 
-	log.Printf("[vault] Discord notification sent for approval %s", req.ID)
+	logger.Info("approval notification sent", "channel", "discord", "approval", req.ID)
 	return nil
 }
 
@@ -122,7 +125,7 @@ func (n *TelegramNotifier) SendApprovalRequest(req ApprovalRequest, approvalURL 
 	apiURL := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", n.BotToken)
 	resp, err := n.client.Post(apiURL, "application/json", bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("send telegram message: %w", err)
+		return fmt.Errorf("send telegram message: %w", withoutURL(err))
 	}
 	defer resp.Body.Close()
 
@@ -130,8 +133,20 @@ func (n *TelegramNotifier) SendApprovalRequest(req ApprovalRequest, approvalURL 
 		return fmt.Errorf("telegram API returned %d", resp.StatusCode)
 	}
 
-	log.Printf("[vault] Telegram notification sent for approval %s", req.ID)
+	logger.Info("approval notification sent", "channel", "telegram", "approval", req.ID)
 	return nil
+}
+
+// withoutURL strips the request URL from an error of the HTTP client. Both
+// channels carry their credential in the URL (the webhook path, the bot
+// token), and *url.Error repeats the URL in its text — which would put the
+// credential into the log line of a failed notification.
+func withoutURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
 }
 
 // escapeMarkdownV2 escapes special characters for Telegram MarkdownV2.
@@ -150,11 +165,12 @@ var telegramEscaper = strings.NewReplacer(
 
 // --- Log Notifier (fallback / development) ---
 
-// LogNotifier logs approval requests to stdout. Used when no webhook is configured.
+// LogNotifier writes approval requests to the diagnostic log, as a warning so
+// it stands out on the console. Used when no webhook is configured.
 type LogNotifier struct{}
 
 func (n *LogNotifier) SendApprovalRequest(req ApprovalRequest, approvalURL string) error {
-	log.Printf("[vault] APPROVAL NEEDED: %s (%s) — %s", req.Action, req.Context, approvalURL)
+	logger.Warn("approval needed", "action", req.Action, "context", req.Context, "url", approvalURL)
 	return nil
 }
 
@@ -175,7 +191,7 @@ func (m *MultiNotifier) SendApprovalRequest(req ApprovalRequest, approvalURL str
 	succeeded := 0
 	for _, n := range m.notifiers {
 		if err := n.SendApprovalRequest(req, approvalURL); err != nil {
-			log.Printf("[vault] Notifier %T failed: %v", n, err)
+			logger.Warn("approval notifier failed", "notifier", fmt.Sprintf("%T", n), logging.Err(err))
 			lastErr = err
 		} else {
 			succeeded++

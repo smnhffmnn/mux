@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"html"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -25,6 +24,8 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // YouTrack REST connection type.
@@ -65,6 +66,8 @@ Timestamps are ISO 8601 in the token owner's YouTrack time zone; date-only field
 Custom fields come back as a name → value map: users as login, enums and states by name, periods as presentation plus minutes.
 get_project lists a project's fields with their allowed values — consult it before writing fields with create_issue or update_issue.
 Write tools are absent on read-only connections. Protected and set-once fields are refused with a message that names the guard.`
+
+var youtrackRESTLog = logging.For("youtrack-rest")
 
 // YouTrackREST wraps the YouTrack REST API as MCP tools.
 type YouTrackREST struct {
@@ -114,7 +117,7 @@ func NewYouTrackREST(conn config.Connection, dialer Dialer) (*YouTrackREST, erro
 
 	return &YouTrackREST{
 		client: &http.Client{
-			Transport: transport,
+			Transport: telemetry.Transport(transport),
 			Timeout:   youtrackRequestTimeout,
 		},
 		baseURL:      baseURL,
@@ -421,18 +424,18 @@ func (y *YouTrackREST) location(ctx context.Context) *time.Location {
 		} `json:"profiles"`
 	}
 	if err := y.callJSON(ctx, "me", nil, nil, nil, &me); err != nil {
-		log.Printf("[youtrack-rest] profile time zone unavailable (%v) — rendering in UTC", err)
+		youtrackRESTLog.WarnContext(ctx, "profile time zone unavailable, rendering in UTC", logging.Err(err))
 		return time.UTC
 	}
 	id := me.Profiles.General.Timezone.ID
 	if id == "" {
-		log.Printf("[youtrack-rest] profile of %q carries no time zone — rendering in UTC", me.Login)
+		youtrackRESTLog.WarnContext(ctx, "profile carries no time zone, rendering in UTC", "login", me.Login)
 		y.tz = time.UTC
 		return y.tz
 	}
 	loc, err := time.LoadLocation(id)
 	if err != nil {
-		log.Printf("[youtrack-rest] unknown profile time zone %q (%v) — rendering in UTC", id, err)
+		youtrackRESTLog.WarnContext(ctx, "unknown profile time zone, rendering in UTC", "time_zone", id, logging.Err(err))
 		y.tz = time.UTC
 		return y.tz
 	}

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -25,6 +24,7 @@ import (
 
 	"github.com/smnhffmnn/mux/internal/blob"
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // Tool parameter descriptions shared by every connector that can send a file.
@@ -144,7 +144,9 @@ func formFieldsArg(req mcp.CallToolRequest) (string, error) {
 // It returns nil when file_path is absent (plain JSON mode) and an error when
 // the arguments contradict each other or the file is unusable. Everything is
 // checked before a request goes out, so a bad path never costs a round trip.
-func parseUpload(req mcp.CallToolRequest, defaultField string) (*multipartUpload, error) {
+// ctx is the call's: a path mux does not let tools read is recorded as a
+// refusal of the call.
+func parseUpload(ctx context.Context, req mcp.CallToolRequest, defaultField string) (*multipartUpload, error) {
 	filePath, err := stringArg(req, "file_path")
 	if err != nil {
 		return nil, err
@@ -193,6 +195,13 @@ func parseUpload(req mcp.CallToolRequest, defaultField string) (*multipartUpload
 		clean = filepath.Clean(config.ExpandHome(filePath))
 		if !filepath.IsAbs(clean) {
 			return nil, fmt.Errorf("file_path must be an absolute path: %s", filePath)
+		}
+		// A blob lives in the state directory and is what an upload is for;
+		// a path there is the log or the journal.
+		if insideOwnFiles(clean) {
+			err := errOwnFiles("file_path", clean)
+			telemetry.MarkRefused(ctx, telemetry.RefusedPath, err.Error())
+			return nil, err
 		}
 	}
 	// Stat before Open: opening a FIFO that has no writer blocks forever, and
@@ -441,7 +450,7 @@ func newBodyRequest(ctx context.Context, method, url string, req mcp.CallToolReq
 		}
 	}
 
-	upload, err := parseUpload(req, defaultFileField)
+	upload, err := parseUpload(ctx, req, defaultFileField)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -506,7 +515,8 @@ func requestError(ctx context.Context, err error, req *http.Request, upload *mul
 		if errors.As(err, &uerr) && uerr.Timeout() {
 			msg := fmt.Sprintf("upload aborted after %s: %s accepted the connection but did not finish taking %d bytes of %s (mux upload timeout, not the server's answer)",
 				uploadTimeout, req.URL.Host, upload.size, upload.fileName)
-			log.Printf("[upload] %s %s: %s", req.Method, req.URL.Redacted(), msg)
+			httpLog.WarnContext(ctx, "upload aborted by the mux upload timeout, the host accepted the connection but did not finish taking the file",
+				"method", req.Method, "host", req.URL.Host, "path", req.URL.Path, "timeout", uploadTimeout, "bytes", upload.size, "file", upload.fileName)
 			return msg
 		}
 	}

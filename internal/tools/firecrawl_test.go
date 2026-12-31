@@ -14,6 +14,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/smnhffmnn/mux/internal/activity"
 	"github.com/smnhffmnn/mux/internal/config"
 )
 
@@ -559,4 +560,17 @@ func TestFirecrawlProbeResult(t *testing.T) {
 			t.Errorf("HTTP %d: connected=%v, %q — want connected=%v and %q in the message", tc.status, connected, message, tc.connected, tc.message)
 		}
 	}
+}
+
+func TestFirecrawl_AccessAndRecord(t *testing.T) {
+	f, fc := newFakeFirecrawl(t)
+	f.body = `{"success":true,"data":{"remainingCredits":40,"planCredits":500}}`
+	// A crawl is a job that keeps running at the provider after the call.
+	requireAccess(t, fc.Tools(), "crawl")
+
+	res, rec := recordToolCall(t, toolNamed(t, fc.Tools(), "usage"), nil)
+	if res.IsError || rec.Access != activity.AccessRead {
+		t.Errorf("usage: %q, access %q", resultText(t, res), rec.Access)
+	}
+	requireHTTPOperation(t, rec, http.MethodGet, http.StatusOK)
 }

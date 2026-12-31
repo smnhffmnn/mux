@@ -416,6 +416,10 @@ type messageContent struct {
 	// of it could not be fetched: an empty or shortened text must not read
 	// as what the message says.
 	incomplete string
+	// cut is true where the text is incomplete because mux stopped at one
+	// of its limits (imapTextMaxSize, imapMaxTextParts), not because the
+	// server failed to deliver.
+	cut bool
 }
 
 // imapMaxTextParts bounds the text parts read of one message. A message is
@@ -512,12 +516,14 @@ func fetchContents(c *imapclient.Client, uids []uint32) (map[uint32]messageConte
 					ids[i] = partID(path)
 				}
 				content.incomplete = fmt.Sprintf("the text is longer than what is shown (about %d KiB are) — get_attachment reads a text part in full by its number (the text is part %s)", imapTextMaxSize>>10, strings.Join(ids, ", "))
+				content.cut = true
 			case missing > 0 && ferr != nil:
 				content.incomplete = fmt.Sprintf("%d of the message's %d text part(s) could not be read: %v", missing, len(l.paths), ferr)
 			case missing > 0:
 				content.incomplete = fmt.Sprintf("the server returned %d of the message's %d text part(s) only", len(l.paths)-missing, len(l.paths))
 			case skipped[uid] > 0:
 				content.incomplete = fmt.Sprintf("the message has %d more text parts than the %d shown — get_attachment reads any part by its number", skipped[uid], imapMaxTextParts)
+				content.cut = true
 			}
 			contents[uid] = content
 		}
@@ -532,6 +538,7 @@ func fetchContents(c *imapclient.Client, uids []uint32) (map[uint32]messageConte
 			content := messageContent{text: text}
 			if cut[uid] {
 				content.incomplete = fmt.Sprintf("the text is longer than what is shown (about %d KiB are), and the server reports no structure for this message, so its parts cannot be read one by one", imapTextMaxSize>>10)
+				content.cut = true
 			}
 			contents[uid] = content
 		}
@@ -790,7 +797,7 @@ func (im *IMAP) handleGetAttachment(ctx context.Context, req mcp.CallToolRequest
 	// trip. writeOutputFile's O_EXCL stays the authority.
 	outputFile := strings.TrimSpace(req.GetString("output_file", ""))
 	if outputFile != "" {
-		if _, err := validateOutputFile(outputFile); err != nil {
+		if _, err := validateOutputFile(ctx, outputFile); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 	}
@@ -837,7 +844,7 @@ func (im *IMAP) handleGetAttachment(ctx context.Context, req mcp.CallToolRequest
 
 		switch {
 		case toPath:
-			written, n, err := writeOutputFile(outputFile, bytes.NewReader(content))
+			written, n, err := writeOutputFile(ctx, outputFile, bytes.NewReader(content))
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}

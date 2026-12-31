@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"log"
 	"net/http"
 	"os"
 	"os/signal"
@@ -17,31 +16,29 @@ import (
 
 	"github.com/smnhffmnn/mux/internal/config"
 	"github.com/smnhffmnn/mux/internal/health"
+	"github.com/smnhffmnn/mux/internal/logging"
 	"github.com/smnhffmnn/mux/internal/tools"
 	"github.com/smnhffmnn/mux/internal/vault"
 )
 
-func runDesktop(s *server.MCPServer, cfg *config.Config, tm *tunnelManager, book *toolBook, ctx context.Context, cancel context.CancelFunc, vlt *vault.Vault, waServer *vault.WebAuthnServer, approvalQueue *vault.ApprovalQueue) {
-	log.Println("[mux] Starting desktop app")
+func runDesktop(s *server.MCPServer, cfg *config.Config, tm *tunnelManager, book *toolBook, ctx context.Context, cancel context.CancelFunc, vlt *vault.Vault, waServer *vault.WebAuthnServer, approvalQueue *vault.ApprovalQueue, obs *observability) {
+	logger.Info("serving desktop")
 	app := NewApp(cfg, version, buildTime, cfg.Server.Port, s, tm, book)
+	app.obs = obs
 
 	// Register config management tools (with app as hot-reloader)
-	configTools := tools.NewConfigTools(cfg, app)
-	for _, t := range configTools.Tools() {
-		s.AddTool(t.Tool, t.Handler)
-		log.Printf("[mux] Registered: %s", t.Tool.Name)
-	}
+	tools.RegisterBuiltin(s, tools.NewConfigTools(cfg, app).Tools()...)
 
 	var vh *vault.VaultHandlers
 	if vlt != nil {
 		vh = vault.NewVaultHandlers(vlt, waServer, approvalQueue)
-		log.Println("[mux] Vault HTTP endpoints registered on /vault/*")
+		vaultLog.Debug("vault endpoints mounted", "path", "/vault/*")
 
 		// Credential socket for git credential helper
 		credSock := vault.NewCredentialSocket(vlt, gitHostsFromConfig(cfg))
 		go func() {
 			if err := credSock.Listen(); err != nil {
-				log.Printf("[vault] Credential socket error: %v", err)
+				vaultLog.Error("credential socket failed", logging.Err(err))
 			}
 		}()
 		defer credSock.Close()
@@ -49,7 +46,7 @@ func runDesktop(s *server.MCPServer, cfg *config.Config, tm *tunnelManager, book
 
 	localRoutes := func(mux *http.ServeMux) {
 		app.oauth.Routes(mux)
-		tools.MountSSHAudit(mux)
+		obs.Mount(mux)
 		if vh != nil {
 			vh.Mount(mux)
 			// The vault's SSH key endpoints are loopback-only (import reads
@@ -77,24 +74,32 @@ func runDesktop(s *server.MCPServer, cfg *config.Config, tm *tunnelManager, book
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),
 		},
+		// Quitting from the menu, the Dock or with Cmd-Q ends the process
+		// inside the toolkit: Run below does not return. This is the one
+		// place such a quit passes through. The calls still running are
+		// recorded as interrupted here, and what is queued for a collector
+		// is sent.
+		OnShutdown: func() { obs.Shutdown(serverShutdownTimeout) },
 	})
 
 	// Wire up event emission from App to Wails
 	app.emitEvent = func(name string, data any) {
 		wailsApp.Event.Emit(name, data)
 	}
+	go app.watchActivity(ctx.Done())
 
 	// Signal handling (os.Interrupt + SIGTERM for consistency with headless)
 	go func() {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 		<-sigCh
-		log.Println("[mux] Shutting down...")
+		logger.Info("shutting down")
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutdownCancel()
 		if err := servers.Shutdown(shutdownCtx); err != nil {
-			log.Printf("[mux] shutdown error: %v", err)
+			logger.Warn("shutdown did not finish in time", logging.Err(err))
 		}
+		obs.Shutdown(serverShutdownTimeout)
 		cancel()
 		wailsApp.Quit()
 	}()
@@ -119,7 +124,10 @@ func runDesktop(s *server.MCPServer, cfg *config.Config, tm *tunnelManager, book
 	})
 
 	// Start Wails app (blocks — owns main thread)
-	if err := wailsApp.Run(); err != nil {
-		log.Fatalf("Wails error: %v", err)
+	err := wailsApp.Run()
+	obs.Shutdown(serverShutdownTimeout)
+	if err != nil {
+		logger.Error("desktop app failed", logging.Err(err))
+		os.Exit(1)
 	}
 }

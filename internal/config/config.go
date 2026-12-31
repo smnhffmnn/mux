@@ -3,7 +3,6 @@ package config
 import (
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,8 +15,14 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/smnhffmnn/mux/internal/logging"
 	"github.com/smnhffmnn/mux/internal/sshclient"
 )
+
+// logger is the logger of the configuration: the config file, the config
+// directory and the instance identity. The secret stores log as "secrets"
+// (secretsLog in secrets.go).
+var logger = logging.For("config")
 
 // legacyProvisioningHeader matches a standalone `[provisioning]` header on its
 // own line (with optional surrounding whitespace). Used to migrate the old
@@ -113,18 +118,21 @@ func MigrateLegacyDir() {
 	}
 	preferred := preferredDir(home)
 	if _, err := os.Stat(preferred); err == nil {
-		log.Printf("[config] WARN: both legacy %s and %s exist; using %s — please reconcile and remove the legacy directory", legacy, preferred, preferred)
+		logger.Warn("both the legacy and the preferred config directory exist, using the preferred one, please reconcile and remove the legacy directory",
+			"path", preferred, "legacy_path", legacy)
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(preferred), 0o700); err != nil {
-		log.Printf("[config] WARN: could not prepare %s (%v); continuing to read from %s", filepath.Dir(preferred), err, legacy)
+		logger.Warn("could not prepare the config directory, continuing to read from the legacy path",
+			"path", filepath.Dir(preferred), "legacy_path", legacy, logging.Err(err))
 		return
 	}
 	if err := os.Rename(legacy, preferred); err != nil {
-		log.Printf("[config] WARN: could not migrate %s to %s (%v); continuing to read from the legacy path — please move it manually", legacy, preferred, err)
+		logger.Warn("could not migrate the config directory, continuing to read from the legacy path, please move it manually",
+			"path", preferred, "legacy_path", legacy, logging.Err(err))
 		return
 	}
-	log.Printf("[config] Migrated config directory from %s to %s", legacy, preferred)
+	logger.Info("config directory migrated", "path", preferred, "legacy_path", legacy)
 }
 
 // --- Core types ---
@@ -432,6 +440,9 @@ type Config struct {
 	Vault        VaultConfig          `toml:"vault,omitempty"`
 	Tunnels      []TunnelConfig       `toml:"tunnels,omitempty"`
 	Blobs        BlobsConfig          `toml:"blobs,omitempty"`
+	Log          *LogConfig           `toml:"log,omitempty"`
+	Activity     ActivityConfig       `toml:"activity,omitempty"`
+	Telemetry    TelemetryConfig      `toml:"telemetry,omitempty"`
 	Connections  []Connection         `toml:"connections,omitempty"`
 
 	// Runtime fields (not persisted). Provisioned entries are tracked by
@@ -515,7 +526,8 @@ func (cfg *Config) SetProvisioned(endpointName string, tunnels []TunnelConfig, c
 		// Writing into a bucket whose endpoint isn't configured means the
 		// entries would be invisible to every aggregator (which iterates
 		// cfg.Provisioning). Log a warning — callers should not hit this path.
-		log.Printf("[config] SetProvisioned called with unknown endpoint name %q — entries will be tracked but invisible until that endpoint is added to config", endpointName)
+		logger.Warn("provisioned entries stored for an unknown endpoint, they are tracked but invisible until that endpoint is added to the config",
+			"endpoint", endpointName)
 	}
 	var provHost, provToken string
 	if endpoint != nil {
@@ -575,7 +587,8 @@ func (cfg *Config) SetProvisioned(endpointName string, tunnels []TunnelConfig, c
 			// Host key verification is not something a provisioning server
 			// switches off for its clients: the flag stays a local decision.
 			if tunnels[i].InsecureHostKey {
-				log.Printf("[config] provisioned tunnel %q asks for insecure_host_key — ignored, host keys are verified against known_hosts", tunnels[i].Name)
+				logger.Warn("provisioned tunnel asks for insecure_host_key, ignored, host keys are verified against known_hosts",
+					"tunnel", tunnels[i].Name)
 				tunnels[i].InsecureHostKey = false
 			}
 		} else {
@@ -778,7 +791,7 @@ func Load(path string) (*Config, error) {
 		path = DefaultConfigPath()
 	}
 	if _, err := os.Stat(path); err == nil {
-		log.Printf("[config] Loading config from %s", path)
+		logger.Info("loading configuration", "path", path)
 		content, err := os.ReadFile(path)
 		if err != nil {
 			return nil, fmt.Errorf("read config %s: %w", path, err)
@@ -797,7 +810,7 @@ func Load(path string) (*Config, error) {
 		toml.Decode(string(migrated), &legacy)
 		migrateFromLegacy(cfg, &legacy)
 	} else {
-		log.Printf("[config] No config file found at %s — using defaults", path)
+		logger.Info("no configuration file found, using defaults", "path", path)
 	}
 
 	// Mark local connections
@@ -859,12 +872,19 @@ func Load(path string) (*Config, error) {
 			parts = append(parts, fmt.Sprintf("%d× %s", n, t))
 		}
 		sort.Strings(parts)
-		log.Printf("[config] %d connections (%s), %d tunnels", len(cfg.Connections), strings.Join(parts, ", "), len(cfg.Tunnels))
+		logger.Info("configuration loaded", "connections", len(cfg.Connections), "types", strings.Join(parts, ", "), "tunnels", len(cfg.Tunnels))
 	} else {
-		log.Printf("[config] No connections configured")
+		logger.Info("no connections configured")
 	}
 
 	cfg.path = path
+	// Absolute: a tool names the file by its full path, whatever directory
+	// mux was started in.
+	if abs, err := filepath.Abs(path); err == nil {
+		loadedPath.Store(abs)
+	} else {
+		loadedPath.Store(path)
+	}
 	return cfg, nil
 }
 
@@ -994,6 +1014,7 @@ func (cfg *Config) Save() error {
 		return fmt.Errorf("write config: %w", err)
 	}
 
+	logger.Info("configuration saved", "path", path)
 	return nil
 }
 
@@ -1080,7 +1101,7 @@ func loadKeychain(cfg *Config) {
 		}
 	}
 
-	log.Printf("[secrets] Loaded %d secrets", secretsLoaded)
+	secretsLog.Info("secrets loaded", "count", secretsLoaded)
 }
 
 func loadEnv(cfg *Config) {
@@ -1363,7 +1384,7 @@ func DeleteSecret(key string) error {
 
 // ValidSecretKey checks that a keychain key matches known mux patterns.
 func ValidSecretKey(key string) bool {
-	if key == "provisioning-token" {
+	if key == "provisioning-token" || key == TelemetryHeadersSecret {
 		return true
 	}
 	// Vault internal secrets (notification config, etc.)

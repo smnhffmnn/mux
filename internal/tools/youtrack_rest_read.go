@@ -15,6 +15,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/blob"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // Read handlers. Every handler returns a tool error (not a Go error) for API
@@ -116,6 +117,7 @@ func (y *YouTrackREST) handleGetIssue(ctx context.Context, req mcp.CallToolReque
 			out.Comments = append(out.Comments, renderComment(c, loc))
 		}
 		if !complete {
+			telemetry.Truncated(ctx, fmt.Sprintf("comments of the issue after %d", len(comments)))
 			return ytResultJSON(map[string]any{"issue": out, "note": fmt.Sprintf("comments truncated after %d — use get_comments with skip to read on", len(comments))})
 		}
 	}
@@ -169,6 +171,7 @@ func (y *YouTrackREST) handleGetComments(ctx context.Context, req mcp.CallToolRe
 	}
 	out := map[string]any{"issue": id, "count": len(comments), "comments": comments}
 	if !complete {
+		telemetry.Truncated(ctx, fmt.Sprintf("comments of the issue after %d", len(comments)))
 		out["note"] = fmt.Sprintf("stopped after %d comments — call again with skip=%d", len(comments), len(comments))
 	}
 	return ytResultJSON(out)
@@ -242,7 +245,7 @@ func (y *YouTrackREST) handleGetAttachment(ctx context.Context, req mcp.CallTool
 	}
 	outputFile := req.GetString("output_file", "")
 	if outputFile != "" {
-		if _, err := validateOutputFile(outputFile); err != nil {
+		if _, err := validateOutputFile(ctx, outputFile); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 	}

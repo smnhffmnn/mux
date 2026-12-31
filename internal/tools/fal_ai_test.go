@@ -9,7 +9,9 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/smnhffmnn/mux/internal/activity"
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 func TestNewFalAI_RequiresToken(t *testing.T) {
@@ -206,5 +208,39 @@ func TestFalAI_ModelRegex(t *testing.T) {
 		if accepted != tc.valid {
 			t.Errorf("model %q: got accepted=%v, want %v", tc.model, accepted, tc.valid)
 		}
+	}
+}
+
+func TestFalAI_AccessAndRecord(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"status":"IN_QUEUE"}`))
+	}))
+	defer srv.Close()
+	fa, err := NewFalAI(config.Connection{Type: config.TypeFalAI, Token: "t", URL: srv.URL}, nil)
+	if err != nil {
+		t.Fatalf("NewFalAI: %v", err)
+	}
+	tools := fa.Tools()
+	requireAccess(t, tools, "submit")
+
+	res, rec := recordToolCall(t, toolNamed(t, tools, "status"), map[string]any{"status_url": srv.URL + "/requests/1/status"})
+	if res.IsError || rec.Access != activity.AccessRead {
+		t.Errorf("status: %q, access %q", resultText(t, res), rec.Access)
+	}
+	requireHTTPOperation(t, rec, http.MethodGet, http.StatusAccepted)
+
+	// The API key goes to the configured host and nowhere else: that is a
+	// rule of the connection, and the call is recorded as refused.
+	res, rec = recordToolCall(t, toolNamed(t, tools, "result"), map[string]any{"response_url": "https://evil.example/requests/1"})
+	requireRefused(t, res, rec, telemetry.RefusedPolicy)
+	if len(rec.Operations) != 1 || rec.Operations[0].Kind != activity.KindRefusal {
+		t.Errorf("operations = %+v, want the refusal alone", rec.Operations)
+	}
+
+	// A URL that is no URL is an argument that cannot be used, not a refusal.
+	res, rec = recordToolCall(t, toolNamed(t, tools, "result"), map[string]any{"response_url": "ftp://" + strings.TrimPrefix(srv.URL, "http://")})
+	if !res.IsError || rec.Outcome != activity.OutcomeError {
+		t.Errorf("ftp URL: outcome %q, want an error", rec.Outcome)
 	}
 }

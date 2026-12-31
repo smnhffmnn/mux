@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"mime/multipart"
 	"net"
@@ -17,7 +18,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -311,7 +311,7 @@ func TestIMAPCreateDraftThenSendDraft(t *testing.T) {
 		t.Fatal(err)
 	}
 	notePath := writeTestFile(t, "notiz.txt", []byte("von der Platte"))
-	logged := captureLog(t)
+	logged := captureIMAPLog(t)
 
 	draft, errText := f.call(f.im.handleCreateDraft, map[string]any{
 		"to":      "Alice <alice@example.org>, bob@example.org",
@@ -346,12 +346,11 @@ func TestIMAPCreateDraftThenSendDraft(t *testing.T) {
 	if n := len(f.smtp.got()); n != 0 {
 		t.Fatalf("create_draft must not send, deliveries = %d", n)
 	}
-	if !strings.Contains(logged.String(), "stored draft "+`"`+draftID+`"`+` in "Mein Entwurf" (2 attachment(s))`) {
-		t.Errorf("the log lacks the draft stored:\n%s", logged.String())
-	}
+	logged.expect(t, slog.LevelInfo, "draft stored", map[string]any{"account": testAccount, "message_id": draftID, "folder": "Mein Entwurf", "attachments": int64(2)})
 	// A file mux read from its own disk is named in the log; a blob is not.
-	if !strings.Contains(logged.String(), "attaching file "+strconv.Quote(notePath)+` (14 bytes) as "Notiz.txt"`) || strings.Count(logged.String(), "attaching file") != 1 {
-		t.Errorf("the log names the file read from disk, and only that:\n%s", logged.String())
+	logged.expect(t, slog.LevelInfo, "attaching local file", map[string]any{"account": testAccount, "path": notePath, "bytes": int64(14), "name": "Notiz.txt"})
+	if n := len(logged.records("attaching local file")); n != 1 {
+		t.Errorf("the log names the file read from disk, and only that, it names %d:\n%s", n, logged)
 	}
 
 	drafts := f.messages("Mein Entwurf")
@@ -390,9 +389,12 @@ func TestIMAPCreateDraftThenSendDraft(t *testing.T) {
 	if copies := f.messages("Sent mail"); len(copies) != 1 || !strings.Contains(copies[0], "Bcc: <hidden@example.org>") {
 		t.Errorf("the Sent copy keeps Bcc, Sent holds %d", len(copies))
 	}
-	if !strings.Contains(logged.String(), `sent "`+draftID+`" to ["alice@example.org" "bob@example.org" "carol@example.org" "hidden@example.org"]`) {
-		t.Errorf("the log lacks the message sent:\n%s", logged.String())
-	}
+	logged.expect(t, slog.LevelInfo, "message sent", map[string]any{
+		"account":    testAccount,
+		"message_id": draftID,
+		"count":      int64(4),
+		"recipients": []string{"alice@example.org", "bob@example.org", "carol@example.org", "hidden@example.org"},
+	})
 }
 
 func TestIMAPSendMessage(t *testing.T) {
@@ -546,7 +548,7 @@ func TestIMAPDraftWithAnAttachmentThatChangesIsNotStored(t *testing.T) {
 	done := make(chan string, 1)
 	go func() {
 		res, _ := f.im.withClient(ctx, func(c *imapclient.Client) (*mcp.CallToolResult, error) {
-			if _, err := f.im.storeDraft(c, m); err != nil {
+			if _, err := f.im.storeDraft(ctx, c, m); err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
 			return mcp.NewToolResultText("stored"), nil
@@ -1495,7 +1497,7 @@ func TestSMTPSessionIsGivenUpWhenNothingMoves(t *testing.T) {
 	t.Cleanup(func() { smtpIdleTimeout = prev })
 
 	f := newMailFixture(t, fixtureOptions{smtp: func(s *fakeSMTP) { s.stallOnData = true }})
-	logged := captureLog(t)
+	logged := captureIMAPLog(t)
 	enc := f.im.compose(outgoingMail{To: []string{"a@example.org"}, Subject: "x", Body: "y"})
 
 	done := make(chan error, 1)
@@ -1510,9 +1512,8 @@ func TestSMTPSessionIsGivenUpWhenNothingMoves(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("a server that never answers holds the session")
 	}
-	if !strings.Contains(logged.String(), "unclear whether") {
-		t.Errorf("an open outcome leaves a line in the log:\n%s", logged.String())
-	}
+	// An open outcome leaves a record in the log.
+	logged.expect(t, slog.LevelWarn, "unclear whether the message was sent", map[string]any{"account": testAccount, "message_id": enc.id, "recipients": []string{"a@example.org"}})
 }
 
 func TestSMTPSessionLastsAsLongAsBytesMove(t *testing.T) {
@@ -1707,15 +1708,13 @@ func TestIMAPFilesAreLoggedBeforeTheyLeave(t *testing.T) {
 	// sent is open, and the file has left the machine either way.
 	f := newMailFixture(t, fixtureOptions{smtp: func(s *fakeSMTP) { s.dropOnData = true }})
 	path := writeTestFile(t, "vertrag.pdf", []byte("inhalt"))
-	logged := captureLog(t)
+	logged := captureIMAPLog(t)
 
 	_, errText := f.call(f.im.handleSendMessage, map[string]any{"to": "a@example.org", "subject": "x", "body": "y", "attachments": []any{path}})
 	if !strings.Contains(errText, "unclear whether sent") {
 		t.Fatalf("result: %q", errText)
 	}
-	if !strings.Contains(logged.String(), "attaching file "+strconv.Quote(path)) {
-		t.Errorf("the log does not name the file:\n%s", logged.String())
-	}
+	logged.expect(t, slog.LevelInfo, "attaching local file", map[string]any{"path": path})
 }
 
 func TestForwardedAttachmentInEveryEncodingIsJudgedByItsBytes(t *testing.T) {

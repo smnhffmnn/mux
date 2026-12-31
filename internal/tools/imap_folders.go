@@ -3,7 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,6 +12,9 @@ import (
 	imapclient "github.com/emersion/go-imap/client"
 	"github.com/emersion/go-imap/commands"
 	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/smnhffmnn/mux/internal/logging"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // Folders of an IMAP account: finding the ones with a role (Drafts, Sent,
@@ -41,14 +44,15 @@ var (
 
 const inboxName = "INBOX"
 
-// logf writes a line to mux's log, prefixed with the account it concerns.
-// Everything a tool changes in the mailbox — a move, a folder created or
-// deleted, a draft stored, a message sent — leaves one, so the owner of the
-// machine can see afterwards what an agent did there. Free-form values
-// (folder names, addresses, IDs) are passed with %q: they come from outside
-// and must not be able to forge a further log line.
-func (im *IMAP) logf(format string, args ...any) {
-	log.Printf("[imap] %s: "+format, append([]any{im.user}, args...)...)
+// logger is mux's log for this mailbox: every record written through it
+// carries the account it concerns. Everything a tool changes in the mailbox —
+// a move, a folder created or deleted, a draft stored, a message sent —
+// leaves a record, so the owner of the machine can see afterwards what an
+// agent did there. Free-form values (folder names, addresses, IDs) are
+// attributes, never part of the message: they come from outside and must not
+// be able to forge a further record.
+func (im *IMAP) logger() *slog.Logger {
+	return imapLog.With("account", im.user)
 }
 
 // --- The mailbox list ---
@@ -213,16 +217,17 @@ func sourceFolder(c *imapclient.Client, arg string) (string, error) {
 
 // moveConversation moves every message of a conversation from one mailbox to
 // another and returns how many there were.
-func (im *IMAP) moveConversation(c *imapclient.Client, convID, from, to string) (int, error) {
+func (im *IMAP) moveConversation(ctx context.Context, c *imapclient.Client, convID, from, to string) (int, error) {
 	thread, err := im.findConversation(c, from, convID)
 	if err != nil {
 		return 0, err
 	}
-	return len(thread), im.moveThread(c, thread, from, to)
+	return len(thread), im.moveThread(ctx, c, thread, from, to)
 }
 
 // moveThread moves the given messages of the mailbox from to the mailbox to.
-func (im *IMAP) moveThread(c *imapclient.Client, thread []imapMsg, from, to string) error {
+// ctx is the tool call's, for the record of the move.
+func (im *IMAP) moveThread(ctx context.Context, c *imapclient.Client, thread []imapMsg, from, to string) error {
 	status, err := c.Select(from, false)
 	if err != nil {
 		return fmt.Errorf("SELECT %s (read-write): %w", from, err)
@@ -233,10 +238,10 @@ func (im *IMAP) moveThread(c *imapclient.Client, thread []imapMsg, from, to stri
 		return fmt.Errorf("%s is read-only on this server — nothing can be moved out of it", from)
 	}
 	if err := im.moveUIDs(c, uidSeqSet(thread), to); err != nil {
-		im.logf("moving %d message(s) from %q to %q failed: %v", len(thread), from, to, err)
+		im.logger().WarnContext(ctx, "moving messages failed", "count", len(thread), "from", from, "to", to, logging.Err(err))
 		return err
 	}
-	im.logf("moved %d message(s) from %q to %q", len(thread), from, to)
+	im.logger().InfoContext(ctx, "messages moved", "count", len(thread), "from", from, "to", to)
 	return nil
 }
 
@@ -342,7 +347,7 @@ func (im *IMAP) expungeUIDs(c *imapclient.Client, seqSet *imaplib.SeqSet, others
 	if !spared.Empty() {
 		item := imaplib.FormatFlagsOp(imaplib.AddFlags, true)
 		if err := c.UidStore(spared, item, []interface{}{imaplib.DeletedFlag}, nil); err != nil {
-			im.logf("message(s) another client had marked for deletion in this folder lost that mark (%v) — none of them was removed", err)
+			im.logger().Warn("messages another client had marked for deletion in this folder lost that mark, none of them was removed", logging.Err(err))
 		}
 	}
 	if expungeErr != nil {
@@ -394,7 +399,7 @@ func (im *IMAP) handleArchiveConversation(ctx context.Context, req mcp.CallToolR
 			return mcp.NewToolResultError(fmt.Sprintf("the conversation already lies in %s, the folder archive_conversation moves to", to)), nil
 		}
 
-		n, err := im.moveConversation(c, convID, from, to)
+		n, err := im.moveConversation(ctx, c, convID, from, to)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -457,7 +462,7 @@ func (im *IMAP) handleDeleteConversation(ctx context.Context, req mcp.CallToolRe
 			return mcp.NewToolResultError(fmt.Sprintf("the conversation already lies in %s, the Trash folder — mux does not delete mail for good", to)), nil
 		}
 
-		n, err := im.moveConversation(c, convID, from, to)
+		n, err := im.moveConversation(ctx, c, convID, from, to)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -542,7 +547,7 @@ func (im *IMAP) handleMoveConversation(ctx context.Context, req mcp.CallToolRequ
 			}
 			for _, m := range thread {
 				if !hasFlag(m.Flags, imaplib.DraftFlag) {
-					return mcp.NewToolResultError(fmt.Sprintf("%s is the Drafts folder, and message %d of the conversation is not a draft (it lacks the \\Draft flag) — mux moves only drafts there. To send what a message says, forward it or write a new one", to, m.UID)), nil
+					return telemetry.Refuse(ctx, telemetry.RefusedPolicy, fmt.Sprintf("%s is the Drafts folder, and message %d of the conversation is not a draft (it lacks the \\Draft flag) — mux moves only drafts there. To send what a message says, forward it or write a new one", to, m.UID)), nil
 				}
 			}
 			if becomesDrafts {
@@ -553,7 +558,7 @@ func (im *IMAP) handleMoveConversation(ctx context.Context, req mcp.CallToolRequ
 		out := map[string]any{"moved": len(thread), "from": from}
 		if to == "" {
 			// Created only now that there is something to move into it.
-			warning, err := im.createFolder(c, boxes, target)
+			warning, err := im.createFolder(ctx, c, boxes, target)
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
@@ -563,7 +568,7 @@ func (im *IMAP) handleMoveConversation(ctx context.Context, req mcp.CallToolRequ
 				out["warnings"] = []string{warning}
 			}
 		}
-		if err := im.moveThread(c, thread, from, to); err != nil {
+		if err := im.moveThread(ctx, c, thread, from, to); err != nil {
 			if out["created"] == true {
 				return mcp.NewToolResultError(fmt.Sprintf("%v (the folder %s was created and is empty)", err, to)), nil
 			}
@@ -609,12 +614,13 @@ func createHint(boxes *mailboxList, name string) string {
 
 // createFolder creates the mailbox name and subscribes to it, as mail
 // clients do — an unsubscribed folder stays hidden in many of them. It
-// returns a warning when only the subscription failed.
-func (im *IMAP) createFolder(c *imapclient.Client, boxes *mailboxList, name string) (warning string, err error) {
+// returns a warning when only the subscription failed. ctx is the tool call's,
+// for the record of the folder.
+func (im *IMAP) createFolder(ctx context.Context, c *imapclient.Client, boxes *mailboxList, name string) (warning string, err error) {
 	if err := c.Create(name); err != nil {
 		return "", fmt.Errorf("CREATE %s: %w%s", name, err, createHint(boxes, name))
 	}
-	im.logf("created folder %q", name)
+	im.logger().InfoContext(ctx, "folder created", "folder", name)
 	if err := c.Subscribe(name); err != nil {
 		return fmt.Sprintf("created, but subscribing to %s failed: %v — some mail clients show only subscribed folders", name, err), nil
 	}
@@ -641,7 +647,7 @@ func (im *IMAP) handleCreateFolder(ctx context.Context, req mcp.CallToolRequest)
 			// wanted it to exist.
 			return imapJSONResult(map[string]any{"folder": box.Name, "created": false, "note": "the folder already exists"})
 		}
-		warning, err := im.createFolder(c, boxes, name)
+		warning, err := im.createFolder(ctx, c, boxes, name)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -677,22 +683,22 @@ func (im *IMAP) handleDeleteFolder(ctx context.Context, req mcp.CallToolRequest)
 			return mcp.NewToolResultError(fmt.Sprintf("folder %q not found — list_mailboxes shows the folders", name)), nil
 		}
 		if strings.EqualFold(box.Name, inboxName) {
-			return mcp.NewToolResultError("the inbox cannot be deleted"), nil
+			return telemetry.Refuse(ctx, telemetry.RefusedProtected, "the inbox cannot be deleted"), nil
 		}
 		for _, attr := range protectedSpecialUse {
 			if hasFlag(box.Attributes, attr) {
-				return mcp.NewToolResultError(fmt.Sprintf("%s is marked %s by the server — mux does not delete a folder with a role", box.Name, attr)), nil
+				return telemetry.Refuse(ctx, telemetry.RefusedProtected, fmt.Sprintf("%s is marked %s by the server — mux does not delete a folder with a role", box.Name, attr)), nil
 			}
 		}
 		for _, role := range []struct{ name, folder string }{
 			{"Drafts", boxes.drafts()}, {"Sent", boxes.sent()}, {"Trash", boxes.trash()}, {"Archive", boxes.archive()},
 		} {
 			if role.folder == box.Name {
-				return mcp.NewToolResultError(fmt.Sprintf("%s is the account's %s folder — mux does not delete a folder with a role", box.Name, role.name)), nil
+				return telemetry.Refuse(ctx, telemetry.RefusedProtected, fmt.Sprintf("%s is the account's %s folder — mux does not delete a folder with a role", box.Name, role.name)), nil
 			}
 		}
 		if boxes.hasChildren(box) {
-			return mcp.NewToolResultError(fmt.Sprintf("%s has subfolders — delete those first", box.Name)), nil
+			return telemetry.Refuse(ctx, telemetry.RefusedProtected, fmt.Sprintf("%s has subfolders — delete those first", box.Name)), nil
 		}
 		if !hasFlag(box.Attributes, imaplib.NoSelectAttr) {
 			// The count and the DELETE are two commands: a message delivered
@@ -703,14 +709,14 @@ func (im *IMAP) handleDeleteFolder(ctx context.Context, req mcp.CallToolRequest)
 				return mcp.NewToolResultError(fmt.Sprintf("STATUS %s: %v", box.Name, err)), nil
 			}
 			if st.Messages > 0 {
-				return mcp.NewToolResultError(fmt.Sprintf("%s holds %d message(s) — deleting the folder would destroy them for good. Move them first (move_conversation with source_folder, or delete_conversation with folder to put them in Trash), then delete the empty folder", box.Name, st.Messages)), nil
+				return telemetry.Refuse(ctx, telemetry.RefusedProtected, fmt.Sprintf("%s holds %d message(s) — deleting the folder would destroy them for good. Move them first (move_conversation with source_folder, or delete_conversation with folder to put them in Trash), then delete the empty folder", box.Name, st.Messages)), nil
 			}
 		}
 
 		if err := c.Delete(box.Name); err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("DELETE %s: %v", box.Name, err)), nil
 		}
-		im.logf("deleted folder %q", box.Name)
+		im.logger().InfoContext(ctx, "folder deleted", "folder", box.Name)
 		// The subscription outlives the mailbox on many servers and would
 		// show clients a folder that is gone. Not worth a warning when the
 		// server has already dropped it.

@@ -7,6 +7,7 @@
   import TestResultComponent from './TestResult.svelte'
   import OAuthFlow from './OAuthFlow.svelte'
   import DeviceAuthFlow from './DeviceAuthFlow.svelte'
+  import { activeView, activityConnection } from '../stores'
 
   let { conn, tunnelNames = [], onUpdate }: { conn: ConnInfo; tunnelNames?: string[]; onUpdate: () => void } = $props()
 
@@ -28,6 +29,12 @@
       .then(doc => { if (current === conn.type) setupDoc = doc })
       .catch(() => { if (current === conn.type) setupDoc = '' })
   })
+
+  // Opens the Activity view narrowed to this connection.
+  function showActivity() {
+    $activityConnection = conn.name
+    $activeView = 'activity'
+  }
 
   async function handleTest() {
     testing = true
@@ -79,6 +86,7 @@
         <button onclick={handleTest} disabled={testing}>
           {testing ? '...' : 'Test'}
         </button>
+        <button onclick={showActivity} title="What agents did through this connection">Activity</button>
         {#if conn.isOAuth}
           <button class:primary={!conn.oauthOK} onclick={() => (showOAuth = true)}>
             {conn.oauthOK ? 'Reauthorize' : 'Authorize'}

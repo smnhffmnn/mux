@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,6 +14,8 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 const (
@@ -48,6 +49,8 @@ Setup (requires pre-registered OAuth app):
    secret_set key=<name>-oauth-client-secret value=YOUR_CLIENT_SECRET
 5. The OAuth browser flow will start automatically on next connection attempt.`
 
+var asanaLog = logging.For("asana")
+
 // Asana wraps the Asana REST API as MCP tools.
 type Asana struct {
 	client *http.Client
@@ -71,7 +74,7 @@ func NewAsana(conn config.Connection, dialer Dialer) (*Asana, error) {
 
 	return &Asana{
 		client: &http.Client{
-			Transport: transport,
+			Transport: telemetry.Transport(transport),
 			Timeout:   30 * time.Second,
 		},
 		token: conn.Token,
@@ -84,10 +87,12 @@ func (a *Asana) Tools() []ToolDef {
 		{
 			Tool:    mcp.NewTool("me", mcp.WithDescription("Get the current authenticated Asana user.")),
 			Handler: a.handleMe,
+			Access:  AccessRead,
 		},
 		{
 			Tool:    mcp.NewTool("workspaces", mcp.WithDescription("List all accessible Asana workspaces.")),
 			Handler: a.handleWorkspaces,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("projects",
@@ -96,6 +101,7 @@ func (a *Asana) Tools() []ToolDef {
 				mcp.WithBoolean("archived", mcp.Description("Include archived projects (default: false)")),
 			),
 			Handler: a.handleProjects,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("sections",
@@ -103,6 +109,7 @@ func (a *Asana) Tools() []ToolDef {
 				mcp.WithString("project", mcp.Required(), mcp.Description("Project GID")),
 			),
 			Handler: a.handleSections,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("tasks",
@@ -114,6 +121,7 @@ func (a *Asana) Tools() []ToolDef {
 				mcp.WithBoolean("completed", mcp.Description("Filter by completion status")),
 			),
 			Handler: a.handleTasks,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("get_task",
@@ -121,6 +129,7 @@ func (a *Asana) Tools() []ToolDef {
 				mcp.WithString("task", mcp.Required(), mcp.Description("Task GID")),
 			),
 			Handler: a.handleGetTask,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("create_task",
@@ -134,6 +143,7 @@ func (a *Asana) Tools() []ToolDef {
 				mcp.WithString("notes", mcp.Description("Task description (plain text)")),
 			),
 			Handler: a.handleCreateTask,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("update_task",
@@ -146,6 +156,7 @@ func (a *Asana) Tools() []ToolDef {
 				mcp.WithBoolean("completed", mcp.Description("Mark task as completed or not")),
 			),
 			Handler: a.handleUpdateTask,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("search",
@@ -159,6 +170,7 @@ func (a *Asana) Tools() []ToolDef {
 				mcp.WithString("due_on_after", mcp.Description("Filter: due on or after YYYY-MM-DD")),
 			),
 			Handler: a.handleSearch,
+			Access:  AccessRead,
 		},
 	}
 }
@@ -331,7 +343,7 @@ func (a *Asana) handleCreateTask(ctx context.Context, req mcp.CallToolRequest) (
 		if json.Unmarshal(data, &created) == nil && created.Data.GID != "" {
 			sectionPayload := map[string]any{"data": map[string]any{"task": created.Data.GID}}
 			if _, sStatus, sErr := a.doAsana(ctx, http.MethodPost, fmt.Sprintf("/sections/%s/addTask", section), sectionPayload); sErr != nil || sStatus != http.StatusOK {
-				log.Printf("[mux] asana: task %s created but failed to add to section %s: status=%d err=%v", created.Data.GID, section, sStatus, sErr)
+				asanaLog.WarnContext(ctx, "task created but adding it to the section failed", "task", created.Data.GID, "section", section, "status", sStatus, logging.Err(sErr))
 			}
 		}
 	}

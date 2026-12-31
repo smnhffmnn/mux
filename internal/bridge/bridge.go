@@ -20,10 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
-	"os"
 	"sync"
 	"time"
 
@@ -31,21 +29,14 @@ import (
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+
+	"github.com/smnhffmnn/mux/internal/logging"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
-// logger defaults to stderr so bridge diagnostics survive even when the
-// standard logger is still discarded (the window before file logging is set
-// up in stdio mode — stdout belongs to the MCP stream). A silent bridge is
-// precisely what makes duplicate-instance problems hard to diagnose.
-var logger = log.New(os.Stderr, "[bridge] ", log.LstdFlags)
-
-// UseStandardLogger reroutes bridge diagnostics through the process-wide
-// standard logger. main calls this once file logging is set up, so bridge
-// runtime messages (re-syncs, session re-inits, call failures) land in
-// mux.log instead of vanishing into the invisible stderr of a stdio session.
-func UseStandardLogger() {
-	logger = log.New(log.Default().Writer(), "[bridge] ", log.Default().Flags())
-}
+// A silent bridge is precisely what makes duplicate-instance problems hard to
+// diagnose: re-syncs, session re-inits and call failures are logged.
+var logger = logging.For("bridge")
 
 // resyncTimeout bounds a tool-list refresh. Without it a hung upstream would
 // stall refreshes forever, since the transport's HTTP client has no timeout.
@@ -262,7 +253,7 @@ func (u *Upstream) resyncWorker(ctx context.Context, s *server.MCPServer) {
 		case <-u.resync:
 			syncCtx, cancel := context.WithTimeout(ctx, resyncTimeout)
 			if err := u.syncTools(syncCtx, s); err != nil {
-				logger.Printf("tool re-sync failed: %v", err)
+				logger.Warn("tool re-sync failed", logging.Err(err))
 			}
 			cancel()
 		}
@@ -284,14 +275,14 @@ func (u *Upstream) syncTools(ctx context.Context, s *server.MCPServer) error {
 	// SetTools replaces the set rather than adding to it, so a tool removed
 	// upstream disappears here too instead of lingering as a dead entry.
 	s.SetTools(mirrored...)
-	logger.Printf("mirroring %d tools from %s", len(mirrored), u.url)
+	logger.Info("mirroring tools", "tools", len(mirrored), "endpoint", u.url)
 	return nil
 }
 
 // forward relays a call to the upstream instance under its original name.
 func (u *Upstream) forward(name string) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		res, err := u.client.CallTool(ctx, u.upstreamCall(name, req))
+		res, err := u.client.CallTool(ctx, u.upstreamCall(ctx, name, req))
 		if err == nil {
 			return res, nil
 		}
@@ -301,34 +292,88 @@ func (u *Upstream) forward(name string) server.ToolHandlerFunc {
 		// itself, so without this every later call fails for the life of the
 		// process while the mirrored tool list still looks healthy.
 		if errors.Is(err, transport.ErrSessionTerminated) {
-			logger.Printf("upstream session gone, re-initializing")
+			logger.WarnContext(ctx, "upstream session gone, re-initializing")
 			if reErr := u.reinitialize(ctx); reErr != nil {
-				logger.Printf("re-initialize failed: %v", reErr)
+				logger.ErrorContext(ctx, "re-initialize failed", logging.Err(reErr))
 				return res, err
 			}
 			u.requestResync()
-			res, err = u.client.CallTool(ctx, u.upstreamCall(name, req))
+			res, err = u.client.CallTool(ctx, u.upstreamCall(ctx, name, req))
 			if err == nil {
 				return res, nil
 			}
 		}
 
-		logger.Printf("call %s failed: %v", name, err)
+		switch {
+		case answered(err):
+			// The instance ran the call — or refused to — and said so. Its
+			// journal has the record; the client gets the error.
+			logger.DebugContext(ctx, "call answered with an error", "tool", name, logging.Err(err))
+		case ctx.Err() != nil:
+			// The client gave up. Whether the instance had begun is in its
+			// journal.
+			logger.DebugContext(ctx, "call cancelled by the client", "tool", name)
+		default:
+			// The instance behind the bridge never answered. If the call
+			// did not reach it, its journal has no record: this line is
+			// the record.
+			logger.ErrorContext(ctx, "no answer from the running instance", "tool", name, logging.Err(err))
+		}
 		return res, err
 	}
+}
+
+// answered reports whether an error of a call is the answer of the instance
+// — a JSON-RPC error it sent — and not a failure to reach it.
+func answered(err error) bool {
+	for _, sentinel := range []error{
+		mcp.ErrParseError, mcp.ErrInvalidRequest, mcp.ErrMethodNotFound, mcp.ErrInvalidParams,
+		mcp.ErrInternalError, mcp.ErrRequestInterrupted, mcp.ErrResourceNotFound,
+	} {
+		if errors.Is(err, sentinel) {
+			return true
+		}
+	}
+	return false
 }
 
 // upstreamCall builds the outgoing request for a mirrored tool.
 //
 // Arguments are forwarded raw rather than through GetArguments, which yields
 // nil for anything that is not a JSON object and would drop such a call's
-// arguments silently. Meta rides along so progress tokens keep working.
-func (u *Upstream) upstreamCall(name string, req mcp.CallToolRequest) mcp.CallToolRequest {
+// arguments silently. Meta rides along so progress tokens — and trace context
+// a client put there — keep working.
+//
+// The bridge is the client of the instance it relays to, and that instance
+// records who called. So the name of the client behind the bridge travels in
+// the request's _meta, under the key MCP defines for a client that names
+// itself per request.
+func (u *Upstream) upstreamCall(ctx context.Context, name string, req mcp.CallToolRequest) mcp.CallToolRequest {
 	var out mcp.CallToolRequest
 	out.Params.Name = name
 	out.Params.Arguments = req.GetRawArguments()
 	out.Params.Meta = req.Params.Meta
+	if s, ok := server.ClientSessionFromContext(ctx).(server.SessionWithClientInfo); ok {
+		info := s.GetClientInfo()
+		out.Params.Meta = telemetry.WithClientInfo(copyMeta(out.Params.Meta), info.Name, info.Version)
+	}
 	return out
+}
+
+// copyMeta returns a copy of a request's _meta, so adding to it leaves the
+// request it came from as it was.
+func copyMeta(m *mcp.Meta) *mcp.Meta {
+	if m == nil {
+		return nil
+	}
+	c := &mcp.Meta{ProgressToken: m.ProgressToken}
+	if m.AdditionalFields != nil {
+		c.AdditionalFields = make(map[string]any, len(m.AdditionalFields)+1)
+		for k, v := range m.AdditionalFields {
+			c.AdditionalFields[k] = v
+		}
+	}
+	return c
 }
 
 // reinitialize re-runs the handshake after the upstream forgot our session.

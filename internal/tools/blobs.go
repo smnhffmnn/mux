@@ -14,6 +14,7 @@ import (
 
 	"github.com/smnhffmnn/mux/internal/blob"
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // Files between the agent and mux go through the blob store (internal/blob)
@@ -124,7 +125,7 @@ func blobInputTree(arg, what string) (string, *blob.Info, error) {
 // consumeBlob deletes a blob a write has used up. nil is fine (a plain path).
 func consumeBlob(info *blob.Info) {
 	if info != nil && blobStore != nil {
-		blobStore.Delete(info.ID)
+		blobStore.Consume(info.ID)
 	}
 }
 
@@ -241,6 +242,9 @@ func readBodyLimited(resp *http.Response, max int64, name, source string) (data 
 	if int64(len(data)) <= max {
 		return data, "", nil
 	}
+	// Whatever becomes of the rest below, the result holds max bytes of a
+	// longer body.
+	telemetry.Truncated(responseContext(resp), "response body at "+blob.FormatSize(max))
 	preview := data[:max]
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// An error body is for reading, not for keeping: it is cut, and

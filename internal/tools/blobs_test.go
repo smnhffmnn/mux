@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/smnhffmnn/mux/internal/blob"
+	"github.com/smnhffmnn/mux/internal/logging"
 )
 
 // useTestBlobStore installs a store under the test's temp dir for the
@@ -126,6 +127,30 @@ func TestBlobInputFileAndTree(t *testing.T) {
 	consumeBlob(nil) // a plain path has nothing to consume
 }
 
+// A blob a write used up leaves the store as "consumed": the log tells it
+// apart from one somebody deleted.
+func TestConsumeBlobIsLoggedAsConsumed(t *testing.T) {
+	s := useTestBlobStore(t)
+	used, _ := s.Put(strings.NewReader("uploaded"), blob.Meta{Name: "u.bin"})
+	dropped, _ := s.Put(strings.NewReader("empty"), blob.Meta{Name: "d.bin"})
+	entries, restore := logging.Capture()
+	defer restore()
+
+	consumeBlob(used)
+	s.Delete(dropped.ID)
+
+	reasons := map[string]any{}
+	for _, e := range entries() {
+		if e.Component == "blob" && e.Message == "blob deleted" {
+			id, _ := e.Attr("id")
+			reasons[id.(string)], _ = e.Attr("reason")
+		}
+	}
+	if reasons[used.ID] != "consumed" || reasons[dropped.ID] != "deleted" {
+		t.Errorf("reasons = %v, want %s consumed and %s deleted", reasons, used.ID, dropped.ID)
+	}
+}
+
 func TestWantsBlobOutput(t *testing.T) {
 	for in, want := range map[string]bool{"blob": true, " Blob ": true, "": false, "/tmp/x": false, "blob:abc": false} {
 		if got := wantsBlobOutput(in); got != want {
@@ -233,7 +258,7 @@ func TestStoreResponseAsBlob(t *testing.T) {
 func TestParseUploadFromBlob(t *testing.T) {
 	s := useTestBlobStore(t)
 	info, _ := s.Put(strings.NewReader("PNGDATA"), blob.Meta{Name: "pic.png", ContentType: "image/png"})
-	u, err := parseUpload(toolRequest(map[string]any{"file_path": "blob:" + info.ID, "form_fields": `{"title":"x"}`}), "file")
+	u, err := parseUpload(context.Background(), toolRequest(map[string]any{"file_path": "blob:" + info.ID, "form_fields": `{"title":"x"}`}), "file")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,14 +298,14 @@ func TestParseUploadFromBlob(t *testing.T) {
 		t.Fatal("2xx must consume the blob")
 	}
 
-	if _, err := parseUpload(toolRequest(map[string]any{"file_path": "blob:nope"}), "file"); err == nil || !strings.Contains(err.Error(), "file_path") {
+	if _, err := parseUpload(context.Background(), toolRequest(map[string]any{"file_path": "blob:nope"}), "file"); err == nil || !strings.Contains(err.Error(), "file_path") {
 		t.Fatalf("bad reference: %v", err)
 	}
 
 	// A nameless blob gets its id plus an extension from the type, so an API
 	// that reads the format off the file name (Whisper) has one.
 	nameless, _ := s.Put(strings.NewReader("RIFF"), blob.Meta{ContentType: "audio/mpeg"})
-	u2, err := parseUpload(toolRequest(map[string]any{"file_path": "blob:" + nameless.ID}), "file")
+	u2, err := parseUpload(context.Background(), toolRequest(map[string]any{"file_path": "blob:" + nameless.ID}), "file")
 	if err != nil || u2.fileName != nameless.ID+".mp3" {
 		t.Fatalf("nameless blob part name = %q (%v)", u2.fileName, err)
 	}
@@ -288,7 +313,7 @@ func TestParseUploadFromBlob(t *testing.T) {
 
 func TestValidateOutputFileBlobSentinel(t *testing.T) {
 	useTestBlobStore(t)
-	got, err := validateOutputFile("blob")
+	got, err := validateOutputFile(context.Background(), "blob")
 	if err != nil || got != blobOutputSentinel {
 		t.Fatalf("%q %v", got, err)
 	}
@@ -298,7 +323,7 @@ func TestValidateOutputFileBlobSentinel(t *testing.T) {
 		t.Fatalf("sentinel did not store a blob: %s", resultText(t, res))
 	}
 	SetBlobStore(nil)
-	if _, err := validateOutputFile("blob"); err == nil || !strings.Contains(err.Error(), "no blob store") {
+	if _, err := validateOutputFile(context.Background(), "blob"); err == nil || !strings.Contains(err.Error(), "no blob store") {
 		t.Fatalf("without a store: %v", err)
 	}
 }
