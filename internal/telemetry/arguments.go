@@ -215,7 +215,20 @@ func summarizeArguments(raw any, info ToolInfo) (summary string, secrets []strin
 			return "", secrets
 		}
 	}
+	if len(out) > summaryTotal && !r.shortURLs && r.mode != ArgumentsFull {
+		// Too large with its URLs at length: with them as short as any
+		// other text, the call may still say what it was about.
+		r.shortURLs = true
+		if out, err = marshalPlain(r.object(args, 0)); err != nil {
+			return "", secrets
+		}
+	}
 	limit := summaryTotal
+	if r.mode == ArgumentsFull {
+		// What was passed is kept up to the limit of this mode, not up to
+		// that of a summary.
+		limit = fullTotal
+	}
 	if len(out) > limit {
 		// Still too large: many arguments, or wide lists. Keep the names
 		// and the sizes — as many as fit — and say that this is what
@@ -263,6 +276,9 @@ func marshalPlain(v any) ([]byte, error) {
 type reducer struct {
 	info ToolInfo
 	mode string
+	// shortURLs keeps a URL only as far as a label is kept: the summary
+	// of a call whose long URLs do not fit into it.
+	shortURLs bool
 	// secrets collects the values of the secret arguments.
 	secrets *[]string
 }
@@ -709,11 +725,13 @@ func (r reducer) text(name, s string) any {
 	}
 	kept := r.scrubbed(s, func(t string) string {
 		if isURL {
-			// A URL is cleaned by rule — no user, no password, no value
-			// of its query — and says what the call was about however
-			// long its path is: it is kept as far as the URL of a
-			// request is.
-			if t = redact.URLArgument(t); !plain(t, summaryURL) {
+			// A URL says what the call was about however long its path
+			// is. Longer than a label it is kept only in the shape the
+			// rules clean whole — see plainURL — and as far as the URL
+			// of a request is kept.
+			t = redact.URLArgument(t)
+			long := !r.shortURLs && plain(t, summaryURL) && plainURL.MatchString(t)
+			if !long && !label(t) {
 				return ""
 			}
 		} else if !label(t) {
@@ -739,6 +757,16 @@ func label(s string) bool { return plain(s, summaryString) }
 // summaryURL is the longest URL or path the summary keeps: the length a
 // URL of an operation is kept to.
 const summaryURL = 1024
+
+// plainURL is the shape of a URL or a path that the rules clean whole, as
+// redact.URLArgument leaves it: http or https or no scheme, a host, a path
+// of segments made of letters, digits and "._~%@+-", a query whose values
+// are replaced, a plain fragment. What a text under a URL name holds
+// besides — a second URL inside the path, a data URL, parameters behind a
+// semicolon, a query without its "?", a sentence — is not of this shape,
+// and longer than a label it is recorded as its size.
+var plainURL = regexp.MustCompile(`^(?:https?://[A-Za-z0-9.-]+(?::[0-9]+)?)?(?:/?[A-Za-z0-9._~%@+-]+)*/?` +
+	`(?:\?[A-Za-z0-9._~%\[\]-]+(?:=REDACTED)?(?:&[A-Za-z0-9._~%\[\]-]+(?:=REDACTED)?)*)?(?:#[A-Za-z0-9._~%/+-]*)?$`)
 
 // plain reports whether a text of at most max bytes holds nothing but
 // printable characters.

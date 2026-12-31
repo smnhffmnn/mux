@@ -457,19 +457,26 @@ func formatDuration(ms int64) string {
 	}
 }
 
-// argumentLine renders the argument summary of a call on one line:
-// name=value pairs in the order of their names, cut to max characters.
-// argumentsField is what the view of one call shows of its arguments: the
-// document as recorded, or — where only the names were recorded — the names
-// as the list of calls shows them.
-func argumentsField(raw json.RawMessage) string {
+// argumentsView is what the view of one call shows of its arguments: the
+// document as recorded — indented for the desktop app — or, where only the
+// names were recorded, the names as the list of calls shows them.
+func argumentsView(raw json.RawMessage, indent bool) string {
 	var names []string
 	if json.Unmarshal(raw, &names) == nil {
-		return argumentLine(raw, 4096)
+		return printable(argumentLine(raw, 4096))
 	}
-	return string(raw)
+	if !indent {
+		return string(raw)
+	}
+	var doc any
+	if json.Unmarshal(raw, &doc) != nil {
+		return ""
+	}
+	return jsonLine(doc, true)
 }
 
+// argumentLine renders the argument summary of a call on one line:
+// name=value pairs in the order of their names, cut to max characters.
 func argumentLine(raw json.RawMessage, max int) string {
 	if len(raw) == 0 {
 		return ""
@@ -606,7 +613,7 @@ func (r *reader) showCall(journalPath, id string) int {
 	field("trace", rec.TraceID)
 	field("parent", rec.ParentSpanID)
 	if len(rec.Arguments) > 0 {
-		field("arguments", argumentsField(rec.Arguments))
+		field("arguments", argumentsView(rec.Arguments, false))
 	}
 	if rec.Result != nil {
 		result := fmt.Sprintf("%d bytes", rec.Result.Bytes)

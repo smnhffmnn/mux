@@ -343,10 +343,10 @@ func TestALongTextIsNotSearchedToItsEnd(t *testing.T) {
 }
 
 // scanLimit is how long one scan may take in the tests that watch what a
-// text costs. A text that costs the square of its length takes minutes at
-// their sizes; one that costs its length, a fraction of a second. The limit
-// stands far from both — and further under the race detector, where the
-// same scans took up to thirteen seconds on a busy machine.
+// text costs. A scan that costs its length takes a fraction of a second at
+// their sizes; one that runs a pattern for every character, far longer than
+// either limit. Under the race detector the same scans took up to thirteen
+// seconds on a busy machine, so the limit stands further out there.
 func scanLimit() time.Duration {
 	if raceDetector {
 		return 30 * time.Second

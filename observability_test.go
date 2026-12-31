@@ -352,11 +352,16 @@ func TestOutputCannotRepaintTheTerminal(t *testing.T) {
 	if got := argumentLine(json.RawMessage(`{"b":"two words","a":1,"c":""}`), 100); got != `a=1 b="two words" c=""` {
 		t.Errorf("argumentLine = %q", got)
 	}
-	if got := argumentsField(json.RawMessage(`["a","b c"]`)); got != `a "b c"` {
-		t.Errorf("argumentsField of names = %q", got)
+	for _, indent := range []bool{false, true} {
+		if got := argumentsView(json.RawMessage(`["a","b c"]`), indent); got != `a "b c"` {
+			t.Errorf("argumentsView of names (indent %v) = %q", indent, got)
+		}
 	}
-	if got := argumentsField(json.RawMessage(`{"a":"b"}`)); got != `{"a":"b"}` {
-		t.Errorf("argumentsField of a summary = %q", got)
+	if got := argumentsView(json.RawMessage(`{"a":"b"}`), false); got != `{"a":"b"}` {
+		t.Errorf("argumentsView of a summary = %q", got)
+	}
+	if got := argumentsView(json.RawMessage(`{"a":"b"}`), true); got != "{\n  \"a\": \"b\"\n}" {
+		t.Errorf("argumentsView of a summary, indented = %q", got)
 	}
 	if got := argumentLine(json.RawMessage(`["a","b c"]`), 100); got != `a "b c"` {
 		t.Errorf("argumentLine of names = %q", got)
