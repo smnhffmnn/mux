@@ -3,11 +3,12 @@ package vault
 import (
 	"encoding/hex"
 	"fmt"
-	"log"
 	"sync"
 	"time"
 
 	"github.com/go-webauthn/webauthn/webauthn"
+
+	"github.com/smnhffmnn/mux/internal/logging"
 )
 
 // WebAuthnConfig configures the FIDO2 relying party.
@@ -120,7 +121,7 @@ func (s *WebAuthnServer) FinishRegistration(body []byte, name string) (*StoredCr
 		return nil, err
 	}
 
-	log.Printf("[vault] WebAuthn credential registered: %s", name)
+	logger.Info("webauthn credential registered", "name", name)
 	return &sc, nil
 }
 
@@ -178,7 +179,7 @@ func (s *WebAuthnServer) FinishLogin(body []byte) (string, error) {
 	// Update sign count
 	credID := b64Encode(credential.ID)
 	if err := s.vault.UpdateCredentialSignCount(credID, credential.Authenticator.SignCount); err != nil {
-		log.Printf("[vault] Warning: failed to update sign count: %v", err)
+		logger.Warn("webauthn sign count update failed", logging.Err(err))
 	}
 
 	// Unlock vault via auth key
@@ -192,7 +193,7 @@ func (s *WebAuthnServer) FinishLogin(body []byte) (string, error) {
 		return "", fmt.Errorf("issue session token: %w", err)
 	}
 
-	log.Printf("[vault] WebAuthn authentication successful, vault unlocked")
+	logger.Info("webauthn authentication successful, vault unlocked")
 	return token, nil
 }
 

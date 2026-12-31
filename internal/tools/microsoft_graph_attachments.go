@@ -215,7 +215,7 @@ func (mg *MicrosoftGraph) attachViaSession(ctx context.Context, draftID string, 
 
 	id, err = mg.uploadRanges(ctx, session.UploadURL, f)
 	if err != nil {
-		mg.cancelUploadSession(session.UploadURL)
+		mg.cancelUploadSession(ctx, session.UploadURL)
 		return "", "", err
 	}
 	if id == "" {
@@ -348,9 +348,11 @@ func (mg *MicrosoftGraph) doPutRange(ctx context.Context, uploadURL string, chun
 }
 
 // cancelUploadSession tells Graph to drop a session that will not complete;
-// best effort, the session expires on its own otherwise.
-func (mg *MicrosoftGraph) cancelUploadSession(uploadURL string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+// best effort, the session expires on its own otherwise. The request belongs
+// to the call (ctx) but does not end with it: a call that was cancelled is
+// one reason a session does not complete.
+func (mg *MicrosoftGraph) cancelUploadSession(ctx context.Context, uploadURL string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, uploadURL, nil)
 	if err != nil {

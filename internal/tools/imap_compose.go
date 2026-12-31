@@ -40,20 +40,24 @@ const uidDescription = "UID of the message to act on, from list_conversations (l
 
 // imapAttachmentsDescription documents the attachments argument of the tools
 // that write mail.
-const imapAttachmentsDescription = "Files to attach, one attachment each: blob:<id> of a blob uploaded to mux (POST /blob, named with X-Blob-Name or ?name=), or an absolute path on the machine running mux (supports ~) — any file mux may read there, except its own configuration. An entry may be an object {\"file\": \"blob:<id>\", \"name\": \"report.xlsx\"} to attach the file under another name (a blob uploaded without a name needs this). Names are unique within the call (case-insensitive); each blob or path may appear once. mux sets no size limit of its own — the mail server's applies, and a send checks the SMTP server's announced maximum before anything is transmitted. A blob is deleted once the draft is stored or the message is sent; after an error it is kept."
+const imapAttachmentsDescription = "Files to attach, one attachment each: blob:<id> of a blob uploaded to mux (POST /blob, named with X-Blob-Name or ?name=), or an absolute path on the machine running mux (supports ~) — any file mux may read there, except those in its own directories (configuration, log and activity journal). An entry may be an object {\"file\": \"blob:<id>\", \"name\": \"report.xlsx\"} to attach the file under another name (a blob uploaded without a name needs this). Names are unique within the call (case-insensitive); each blob or path may appear once. mux sets no size limit of its own — the mail server's applies, and a send checks the SMTP server's announced maximum before anything is transmitted. A blob is deleted once the draft is stored or the message is sent; after an error it is kept."
 
 // maxAttachmentNameLen keeps an attachment's name within what a header line
 // carries once it is encoded (RFC 5322: 998 octets a line).
 const maxAttachmentNameLen = 255
 
 // parseIMAPAttachments reads the attachments argument (parseInputAttachments).
-func parseIMAPAttachments(req mcp.CallToolRequest) ([]inputAttachment, error) {
-	return parseInputAttachments(req, func(f inputAttachment) error {
+// An entry that names a file in a place mux attaches nothing from — its own
+// configuration, its own state — makes the call a refused one.
+func parseIMAPAttachments(ctx context.Context, req mcp.CallToolRequest) ([]inputAttachment, error) {
+	files, err := parseInputAttachments(req, func(f inputAttachment) error {
 		if len(f.name) > maxAttachmentNameLen {
 			return fmt.Errorf("attachments: the name %q… is %d bytes long, more than the %d a mail header carries", truncateName(f.name, 40), len(f.name), maxAttachmentNameLen)
 		}
 		return nil
 	})
+	markAttachmentRefusal(ctx, err)
+	return files, err
 }
 
 // uidArg reads the uid argument: 0 when it is optional and absent (or null).
@@ -206,10 +210,10 @@ func (m outgoingMail) recipients() []string {
 // was about to leave it. It is written before the message goes anywhere: a
 // transfer that fails or ends without an answer may have delivered the file
 // all the same. Blobs are not logged: the agent uploaded them itself.
-func (im *IMAP) logAttachedFiles(m outgoingMail) {
+func (im *IMAP) logAttachedFiles(ctx context.Context, m outgoingMail) {
 	for _, a := range m.Attachments {
 		if a.file != nil && a.file.blob == nil {
-			im.logf("attaching file %q (%d bytes) as %q", a.file.path, a.file.size, a.name)
+			im.logger().InfoContext(ctx, "attaching local file", "path", a.file.path, "bytes", a.file.size, "name", a.name)
 		}
 	}
 }
@@ -869,7 +873,7 @@ func normalizeCRLF(s string) string {
 
 // prepareNew builds a message that answers nothing: new recipients, a new
 // subject, no threading headers.
-func prepareNew(req mcp.CallToolRequest) (outgoingMail, error) {
+func prepareNew(ctx context.Context, req mcp.CallToolRequest) (outgoingMail, error) {
 	var m outgoingMail
 	var err error
 	if m.To, err = recipientsArg("to", req.GetString("to", "")); err != nil {
@@ -886,7 +890,7 @@ func prepareNew(req mcp.CallToolRequest) (outgoingMail, error) {
 	if len(m.To) == 0 || strings.TrimSpace(m.Subject) == "" || m.Body == "" {
 		return m, fmt.Errorf("to, subject and body are required")
 	}
-	files, err := parseIMAPAttachments(req)
+	files, err := parseIMAPAttachments(ctx, req)
 	if err != nil {
 		return m, err
 	}
@@ -1345,6 +1349,7 @@ func (im *IMAP) draftTools() []ToolDef {
 				mcp.WithDestructiveHintAnnotation(false),
 			),
 			Handler: im.handleCreateDraft,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("create_reply_draft",
@@ -1358,6 +1363,7 @@ func (im *IMAP) draftTools() []ToolDef {
 				mcp.WithDestructiveHintAnnotation(false),
 			),
 			Handler: im.handleCreateReplyDraft,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("create_forward_draft",
@@ -1375,6 +1381,7 @@ func (im *IMAP) draftTools() []ToolDef {
 				mcp.WithDestructiveHintAnnotation(false),
 			),
 			Handler: im.handleCreateForwardDraft,
+			Access:  AccessWrite,
 		},
 	}
 }
@@ -1384,13 +1391,13 @@ func (im *IMAP) draftTools() []ToolDef {
 const forwardDescription = "The message's text is quoted and its attachments are attached again (include_attachments=false leaves them out); what is quoted is plain text, so an HTML layout or the place of inline pictures is not reproduced. With as_attachment the original goes along whole instead, as an attached .eml file with its headers (Bcc removed), formatting and attachments. A message whose text or attachments cannot be read is not forwarded in part: the call fails and says which way remains."
 
 func (im *IMAP) handleCreateDraft(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	m, err := prepareNew(req)
+	m, err := prepareNew(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
 	return im.withClient(ctx, func(c *imapclient.Client) (*mcp.CallToolResult, error) {
-		out, err := im.storeDraft(c, m)
+		out, err := im.storeDraft(ctx, c, m)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -1410,7 +1417,7 @@ func (im *IMAP) handleCreateReplyDraft(ctx context.Context, req mcp.CallToolRequ
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	files, err := parseIMAPAttachments(req)
+	files, err := parseIMAPAttachments(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1426,7 +1433,7 @@ func (im *IMAP) handleCreateReplyDraft(ctx context.Context, req mcp.CallToolRequ
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		m.addFiles(files)
-		out, err := im.storeDraft(c, m)
+		out, err := im.storeDraft(ctx, c, m)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -1442,7 +1449,7 @@ func (im *IMAP) handleCreateForwardDraft(ctx context.Context, req mcp.CallToolRe
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	files, err := parseIMAPAttachments(req)
+	files, err := parseIMAPAttachments(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1457,7 +1464,7 @@ func (im *IMAP) handleCreateForwardDraft(ctx context.Context, req mcp.CallToolRe
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		m.addFiles(files)
-		out, err := im.storeDraft(c, m)
+		out, err := im.storeDraft(ctx, c, m)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -1469,16 +1476,17 @@ func (im *IMAP) handleCreateForwardDraft(ctx context.Context, req mcp.CallToolRe
 }
 
 // storeDraft encodes m, stores it in the Drafts folder and returns the
-// fields every draft tool reports. The blobs of its files are used up.
-func (im *IMAP) storeDraft(c *imapclient.Client, m outgoingMail) (map[string]any, error) {
+// fields every draft tool reports. The blobs of its files are used up. ctx
+// is the tool call's, for the records of what was stored.
+func (im *IMAP) storeDraft(ctx context.Context, c *imapclient.Client, m outgoingMail) (map[string]any, error) {
 	enc := im.compose(m)
 	// Before the transfer, so the line is there however it ends.
-	im.logAttachedFiles(m)
+	im.logAttachedFiles(ctx, m)
 	folder, err := appendDraft(c, enc)
 	if err != nil {
 		return nil, err
 	}
-	im.logf("stored draft %q in %q (%d attachment(s))", enc.id, folder, len(m.Attachments))
+	im.logger().InfoContext(ctx, "draft stored", "message_id", enc.id, "folder", folder, "attachments", len(m.Attachments))
 	m.consumeBlobs()
 
 	out := map[string]any{

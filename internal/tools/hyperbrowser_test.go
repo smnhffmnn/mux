@@ -2,8 +2,13 @@ package tools
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/smnhffmnn/mux/internal/activity"
+	"github.com/smnhffmnn/mux/internal/config"
 )
 
 // TestFilterAgentStatusResponse_StripsScreenshots verifies that
@@ -152,5 +157,30 @@ func TestScreenshotFieldRegex_DoesNotMatchSimilarKeys(t *testing.T) {
 		if got != c {
 			t.Errorf("regex should not have matched %q, got %q", c, got)
 		}
+	}
+}
+
+func TestHyperbrowser_AccessAndRecord(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"sessions":[]}`))
+	}))
+	defer srv.Close()
+	h, err := NewHyperbrowser(config.Connection{URL: srv.URL, Token: "k"}, nil)
+	if err != nil {
+		t.Fatalf("NewHyperbrowser: %v", err)
+	}
+	requireAccess(t, h.Tools(), "session_create", "session_stop", "browser_use_agent_start", "cdp_evaluate", "crawl")
+
+	res, rec := recordToolCall(t, toolNamed(t, h.Tools(), "session_list"), nil)
+	if res.IsError || rec.Access != activity.AccessRead {
+		t.Errorf("session_list: %q, access %q", resultText(t, res), rec.Access)
+	}
+	requireHTTPOperation(t, rec, http.MethodGet, http.StatusOK)
+
+	// What an agent tells the browser to do is content: the record keeps its
+	// size.
+	_, rec = recordToolCall(t, toolNamed(t, h.Tools(), "browser_use_agent_start"), map[string]any{"task": "log in as alice"})
+	if strings.Contains(string(rec.Arguments), "alice") {
+		t.Errorf("the task was recorded: %s", rec.Arguments)
 	}
 }

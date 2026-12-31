@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -21,6 +20,7 @@ import (
 	"time"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
 )
 
 const (
@@ -39,6 +39,8 @@ const (
 	// than twice as long is replaced at half its life.
 	googleRefreshEarly = time.Minute
 )
+
+var googleAuthLog = logging.For("google-auth")
 
 // googleTokenSource signs in as a Google service account: it exchanges an
 // assertion signed with the account's private key for an access token
@@ -138,14 +140,14 @@ func (s *googleTokenSource) Token(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
-		log.Printf("[google-auth] %q: sign-in as %q failed: %v", s.name, s.email, err)
+		googleAuthLog.WarnContext(ctx, "sign-in failed", "connection", s.name, "account", s.email, logging.Err(err))
 		err = fmt.Errorf("google sign-in as %s: %w", s.email, err)
 		if ctx.Err() == nil { // a cancelled call says nothing about the next one
 			s.failure, s.failedAt = err, s.now()
 		}
 		return "", err
 	}
-	log.Printf("[google-auth] %q: signed in as %q, token valid for %s", s.name, s.email, life)
+	googleAuthLog.InfoContext(ctx, "signed in", "connection", s.name, "account", s.email, "valid_for", life)
 	s.token, s.expiry = token, s.now().Add(life-min(googleRefreshEarly, life/2))
 	s.failure = nil
 	return token, nil

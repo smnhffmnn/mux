@@ -24,6 +24,8 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // smtpIdleTimeout ends an SMTP session in which nothing moves: no byte read
@@ -51,6 +53,7 @@ func (im *IMAP) sendTools() []ToolDef {
 				mcp.WithOpenWorldHintAnnotation(true),
 			),
 			Handler: im.handleSendDraft,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("send_message",
@@ -64,6 +67,7 @@ func (im *IMAP) sendTools() []ToolDef {
 				mcp.WithOpenWorldHintAnnotation(true),
 			),
 			Handler: im.handleSendMessage,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("reply_send",
@@ -77,6 +81,7 @@ func (im *IMAP) sendTools() []ToolDef {
 				mcp.WithOpenWorldHintAnnotation(true),
 			),
 			Handler: im.handleReplySend,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("forward_send",
@@ -94,6 +99,7 @@ func (im *IMAP) sendTools() []ToolDef {
 				mcp.WithOpenWorldHintAnnotation(true),
 			),
 			Handler: im.handleForwardSend,
+			Access:  AccessWrite,
 		},
 	}
 }
@@ -150,7 +156,7 @@ func (im *IMAP) handleSendDraft(ctx context.Context, req mcp.CallToolRequest) (*
 		if err := im.submit(ctx, out.recipients, draft, out.transmitHead); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		im.logSent(draft.id, out.recipients)
+		im.logSent(ctx, draft.id, out.recipients)
 
 		// Sent from here on: what fails now is reported as a warning, never as
 		// an error an agent might answer by sending again. The draft is flagged
@@ -197,7 +203,7 @@ func (im *IMAP) handleSendDraft(ctx context.Context, req mcp.CallToolRequest) (*
 }
 
 func (im *IMAP) handleSendMessage(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	m, err := prepareNew(req)
+	m, err := prepareNew(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -218,7 +224,7 @@ func (im *IMAP) handleReplySend(ctx context.Context, req mcp.CallToolRequest) (*
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	files, err := parseIMAPAttachments(req)
+	files, err := parseIMAPAttachments(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -243,7 +249,7 @@ func (im *IMAP) handleForwardSend(ctx context.Context, req mcp.CallToolRequest) 
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	files, err := parseIMAPAttachments(req)
+	files, err := parseIMAPAttachments(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -271,11 +277,11 @@ func (im *IMAP) sendComposed(ctx context.Context, c *imapclient.Client, m outgoi
 	recipients := m.recipients()
 	out := sendHeads(enc.head, time.Now())
 	// Before the transfer, so the line is there however it ends.
-	im.logAttachedFiles(m)
+	im.logAttachedFiles(ctx, m)
 	if err := im.submit(ctx, recipients, enc, out.transmitHead); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	im.logSent(enc.id, recipients)
+	im.logSent(ctx, enc.id, recipients)
 
 	var warnings []string
 	sentCopy, warning := im.saveSentCopy(c, enc, out.sentHead)
@@ -303,9 +309,9 @@ func (im *IMAP) sendComposed(ctx context.Context, c *imapclient.Client, m outgoi
 }
 
 // logSent records a message the SMTP server accepted: which one, and to
-// whom.
-func (im *IMAP) logSent(messageID string, recipients []string) {
-	im.logf("sent %q to %q", messageID, recipients)
+// whom. ctx is the tool call's, so the record carries the call it belongs to.
+func (im *IMAP) logSent(ctx context.Context, messageID string, recipients []string) {
+	im.logger().InfoContext(ctx, "message sent", "message_id", messageID, "count", len(recipients), "recipients", recipients)
 }
 
 // --- Drafts ---
@@ -533,8 +539,16 @@ func (im *IMAP) saveSentCopy(c *imapclient.Client, msg *encodedMail, head []byte
 // the given recipients. Until the server has the complete message nothing is
 // sent; an error after that point — the connection lost while waiting for
 // the final reply — leaves open whether the server accepted it, and says so.
-func (im *IMAP) submit(ctx context.Context, recipients []string, msg *encodedMail, head []byte) error {
-	c, err := im.dialSMTP(ctx)
+//
+// The session with the SMTP server is one operation of the call: from the
+// dial to the server's answer, failed whenever submit fails.
+func (im *IMAP) submit(ctx context.Context, recipients []string, msg *encodedMail, head []byte) (err error) {
+	// ctx stays the call's: what is logged below belongs to the call, not
+	// to this one of its operations.
+	sessionCtx, op := telemetry.StartMail(ctx, "smtp", im.smtp.host, im.smtp.port)
+	defer func() { op.End(err) }()
+
+	c, err := im.dialSMTP(sessionCtx)
 	if err != nil {
 		return fmt.Errorf("not sent: %w", err)
 	}
@@ -579,7 +593,7 @@ func (im *IMAP) submit(ctx context.Context, recipients []string, msg *encodedMai
 		if errors.As(err, &refused) {
 			return fmt.Errorf("not sent: the SMTP server refused the message: %w", err)
 		}
-		im.logf("unclear whether %q was sent to %q: %v", msg.id, recipients, c.explain(err))
+		im.logger().WarnContext(ctx, "unclear whether the message was sent", "message_id", msg.id, "count", len(recipients), "recipients", recipients, logging.Err(c.explain(err)))
 		return fmt.Errorf("unclear whether sent: the connection failed after the message was transmitted (%v) — check the recipient or the Sent folder before sending again", c.explain(err))
 	}
 	_ = c.Quit()

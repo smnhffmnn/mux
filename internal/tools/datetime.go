@@ -16,6 +16,7 @@ var DateTimeTool = ToolDef{
 		),
 	),
 	Handler: handleDateTime,
+	Access:  AccessRead,
 }
 
 func handleDateTime(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {

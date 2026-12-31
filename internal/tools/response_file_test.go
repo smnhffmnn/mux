@@ -2,15 +2,22 @@ package tools
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/smnhffmnn/mux/internal/activity"
+	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // savedPath extracts the file path a save-to-file result reports.
@@ -44,14 +51,14 @@ func TestValidateOutputFile(t *testing.T) {
 		t.Fatalf("setup: %v", err)
 	}
 
-	if _, err := validateOutputFile("relative/path.mp3"); err == nil {
+	if _, err := validateOutputFile(context.Background(), "relative/path.mp3"); err == nil {
 		t.Error("relative path should be rejected before the request is sent")
 	}
-	if _, err := validateOutputFile(existing); err == nil {
+	if _, err := validateOutputFile(context.Background(), existing); err == nil {
 		t.Error("existing file should be rejected before the request is sent")
 	}
 	fresh := filepath.Join(t.TempDir(), "sub", "new.mp3")
-	got, err := validateOutputFile(fresh)
+	got, err := validateOutputFile(context.Background(), fresh)
 	if err != nil {
 		t.Errorf("fresh path rejected: %v", err)
 	}
@@ -126,18 +133,24 @@ func TestBinaryResponseExt(t *testing.T) {
 	}
 }
 
-// captureLog collects what the standard logger writes during the test.
-func captureLog(t *testing.T) *bytes.Buffer {
+// fileRecords captures the log for the test and returns a function that
+// reports the files recorded as written since: "<path> <bytes>" each.
+func fileRecords(t *testing.T) func() []string {
 	t.Helper()
-	var buf bytes.Buffer
-	prev, flags := log.Writer(), log.Flags()
-	log.SetOutput(&buf)
-	log.SetFlags(0)
-	t.Cleanup(func() {
-		log.SetOutput(prev)
-		log.SetFlags(flags)
-	})
-	return &buf
+	entries, restore := logging.Capture()
+	t.Cleanup(restore)
+	return func() []string {
+		var out []string
+		for _, e := range entries() {
+			if e.Component != "output" || e.Message != "file written" {
+				continue
+			}
+			path, _ := e.Attr("path")
+			n, _ := e.Attr("bytes")
+			out = append(out, fmt.Sprintf("%v %v", path, n))
+		}
+		return out
+	}
 }
 
 // failingReader yields some bytes and then an error, like a body that breaks
@@ -153,57 +166,239 @@ func (r *failingReader) Read(p []byte) (int, error) {
 }
 
 func TestWriteOutputFile(t *testing.T) {
-	logged := captureLog(t)
+	written := fileRecords(t)
+	store, stop := telemetry.StartTest(t.TempDir())
+	defer stop()
 	dir := t.TempDir()
-
-	// A new file in a directory that does not exist yet, and one log line
-	// naming where it went.
 	dest := filepath.Join(dir, "new", "report.pdf")
-	path, n, err := writeOutputFile(dest, strings.NewReader("content"))
-	if err != nil || path != dest || n != 7 {
-		t.Fatalf("writeOutputFile = %q, %d, %v", path, n, err)
-	}
-	if got, _ := os.ReadFile(dest); string(got) != "content" {
-		t.Fatalf("file holds %q", got)
-	}
-	if want := "[output] wrote " + strconv.Quote(dest) + " (7 bytes)\n"; logged.String() != want {
-		t.Errorf("log = %q, want %q", logged.String(), want)
-	}
-
-	// The write itself refuses an existing file — the early check in
-	// validateOutputFile may be seconds old by now.
-	logged.Reset()
-	if _, _, err := writeOutputFile(dest, strings.NewReader("other")); err == nil || !strings.Contains(err.Error(), "already exists") {
-		t.Fatalf("an existing file must be refused, got %v", err)
-	}
-	if got, _ := os.ReadFile(dest); string(got) != "content" {
-		t.Errorf("the existing file was changed: %q", got)
-	}
-
-	// A source that breaks off leaves no half-written file behind, so a
-	// retry with the same path is not blocked.
 	broken := filepath.Join(dir, "broken.bin")
-	if _, _, err := writeOutputFile(broken, &failingReader{}); err == nil || !strings.Contains(err.Error(), "write file") {
-		t.Fatalf("a failing source must be an error, got %v", err)
-	}
-	if _, err := os.Stat(broken); err == nil {
-		t.Errorf("the half-written file was left behind")
-	}
 
-	if _, _, err := writeOutputFile("relative.txt", strings.NewReader("x")); err == nil || !strings.Contains(err.Error(), "absolute path") {
-		t.Fatalf("a relative path must be refused, got %v", err)
+	// The calls run inside a tool call, as they do in a handler.
+	telemetry.CallTool(context.Background(), "t_write", func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		// A new file in a directory that does not exist yet.
+		path, n, err := writeOutputFile(ctx, dest, strings.NewReader("content"))
+		if err != nil || path != dest || n != 7 {
+			t.Fatalf("writeOutputFile = %q, %d, %v", path, n, err)
+		}
+		if got, _ := os.ReadFile(dest); string(got) != "content" {
+			t.Fatalf("file holds %q", got)
+		}
+
+		// The write itself refuses an existing file — the early check in
+		// validateOutputFile may be seconds old by now.
+		if _, _, err := writeOutputFile(ctx, dest, strings.NewReader("other")); err == nil || !strings.Contains(err.Error(), "already exists") {
+			t.Fatalf("an existing file must be refused, got %v", err)
+		}
+		if got, _ := os.ReadFile(dest); string(got) != "content" {
+			t.Errorf("the existing file was changed: %q", got)
+		}
+
+		// A source that breaks off leaves no half-written file behind, so
+		// a retry with the same path is not blocked.
+		if _, _, err := writeOutputFile(ctx, broken, &failingReader{}); err == nil || !strings.Contains(err.Error(), "write file") {
+			t.Fatalf("a failing source must be an error, got %v", err)
+		}
+		if _, err := os.Stat(broken); err == nil {
+			t.Errorf("the half-written file was left behind")
+		}
+
+		if _, _, err := writeOutputFile(ctx, "relative.txt", strings.NewReader("x")); err == nil || !strings.Contains(err.Error(), "absolute path") {
+			t.Fatalf("a relative path must be refused, got %v", err)
+		}
+		return mcp.NewToolResultText("done"), nil
+	}, nil)
+
+	// One file was written: one line in the log, one operation of the call.
+	if got := written(); len(got) != 1 || got[0] != dest+" 7" {
+		t.Errorf("log = %q, want one record for %s", got, dest)
 	}
-	if logged.Len() != 0 {
-		t.Errorf("nothing was written, yet the log says: %q", logged.String())
+	calls, _ := store.Query(activity.Filter{}, 10)
+	if len(calls) != 1 || len(calls[0].Operations) != 1 {
+		t.Fatalf("activity = %+v", calls)
+	}
+	if op := calls[0].Operations[0]; op.Kind != activity.KindFile || op.Target != dest || op.Bytes != 7 {
+		t.Errorf("operation = %+v", op)
 	}
 }
 
-// A path is free-form text from a tool argument: a line break in it must not
-// start a log line of its own.
-func TestLogFileWrittenQuotesThePath(t *testing.T) {
-	logged := captureLog(t)
-	logFileWritten("/tmp/a\n[output] wrote \"/etc/passwd\" (1 bytes)", 3)
-	if got := logged.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, `\n`) {
-		t.Errorf("the path must stay on one line, escaped: %q", got)
+// A tool may write wherever mux may — except into mux's own state directory,
+// where a written file could pass for a record of the journal.
+func TestOutputFileInTheStateDirectoryIsRefused(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := os.MkdirAll(config.StateDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, stop := telemetry.StartTest(t.TempDir())
+	defer stop()
+	target := filepath.Join(config.StateDir(), "activity.jsonl.3")
+
+	if _, err := validateOutputFile(context.Background(), target); err == nil || !strings.Contains(err.Error(), "own directories") {
+		t.Errorf("validateOutputFile accepted %s: %v", target, err)
+	}
+	res, _ := telemetry.CallTool(context.Background(), "t_forge", func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if _, _, err := writeOutputFile(ctx, target, strings.NewReader("{}")); err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		return mcp.NewToolResultText("written"), nil
+	}, nil)
+	if !res.IsError {
+		t.Fatal("a file was written into the state directory")
+	}
+	if _, err := os.Stat(target); err == nil {
+		t.Errorf("%s exists", target)
+	}
+	calls, _ := store.Query(activity.Filter{}, 10)
+	if len(calls) != 1 || calls[0].Outcome != activity.OutcomeRefused || calls[0].Refusal != telemetry.RefusedPath {
+		t.Errorf("activity = %+v", calls)
+	}
+	// Next to the state directory is as free as anywhere else.
+	if _, err := validateOutputFile(context.Background(), filepath.Join(state, "elsewhere.txt")); err != nil {
+		t.Errorf("a path outside the state directory was refused: %v", err)
+	}
+}
+
+// The rule holds for the file itself, under whatever name it is reached: a
+// hard link elsewhere, a link to a directory inside, a file that is yet to
+// be created below such a link.
+func TestOwnFilesAreRecognizedThroughLinks(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for _, dir := range []string{config.StateDir(), filepath.Join(config.StateDir(), "blobs"), config.Dir()} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	journal := filepath.Join(config.StateDir(), "activity.jsonl")
+	secrets := filepath.Join(config.Dir(), "secrets.toml")
+	for _, f := range []string{journal, secrets} {
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	elsewhere := t.TempDir()
+
+	hard := filepath.Join(elsewhere, "innocent.txt")
+	if err := os.Link(journal, hard); err != nil {
+		t.Skipf("no hard links here: %v", err)
+	}
+	soft := filepath.Join(elsewhere, "link-to-secrets")
+	if err := os.Symlink(secrets, soft); err != nil {
+		t.Skipf("no symbolic links here: %v", err)
+	}
+	dirLink := filepath.Join(elsewhere, "dir")
+	if err := os.Symlink(filepath.Join(config.StateDir(), "blobs"), dirLink); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{
+		journal, secrets, hard, soft,
+		filepath.Join(config.Dir(), "config.toml"),             // not there yet
+		filepath.Join(dirLink, "new-file"),                     // not there yet, below a link
+		filepath.Join(config.StateDir(), "..", "mux", "x.log"), // by a detour
+	} {
+		if !insideOwnFiles(path) {
+			t.Errorf("%s is not recognized as one of mux's own files", path)
+		}
+	}
+	for _, path := range []string{
+		filepath.Join(elsewhere, "report.txt"),
+		filepath.Join(defaultOutputDir(), "result.json"), // where results go by default
+	} {
+		if insideOwnFiles(path) {
+			t.Errorf("%s is taken for one of mux's own files", path)
+		}
+	}
+}
+
+// The rule for mux's own directories holds where they do not exist yet, for
+// a configuration loaded from elsewhere, and leaves the output directory
+// usable where state and configuration share a directory.
+func TestOwnDirectoriesThatDoNotExistYetAndTheSharedOne(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "cfg"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+	// Nothing exists: the first file in either directory is not a tool's.
+	for _, p := range []string{
+		filepath.Join(config.Dir(), "config.toml"),
+		filepath.Join(config.StateDir(), "activity.jsonl"),
+	} {
+		if !insideOwnFiles(p) {
+			t.Errorf("%s is not taken for one of mux's own files", p)
+		}
+	}
+	if insideOwnFiles(filepath.Join(root, "elsewhere", "report.pdf")) {
+		t.Error("a file elsewhere is taken for one of mux's own")
+	}
+
+	// One directory for both: results stay usable, the rest stays closed.
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "cfg"))
+	if p := filepath.Join(defaultOutputDir(), "r.bin"); insideOwnFiles(p) {
+		t.Errorf("%s, in the output directory, is refused", p)
+	}
+	if p := filepath.Join(config.StateDir(), "activity.jsonl"); !insideOwnFiles(p) {
+		t.Errorf("%s is not refused", p)
+	}
+}
+
+// The rule for mux's own directories holds for a path in another case, for
+// a hard link and for a configuration given by a relative path.
+func TestOwnDirectoriesByAnotherCaseByHardLinkAndByRelativeConfig(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "cfg"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+
+	// Before the directory exists it is protected under any case of its
+	// name — on a file system that ignores case, "MUX" would become it —
+	// and so is the directory itself.
+	dir := config.Dir()
+	other := filepath.Join(filepath.Dir(dir), strings.ToUpper(filepath.Base(dir)))
+	for _, p := range []string{filepath.Join(other, "config.toml"), dir, other} {
+		if !insideOwnFiles(p) {
+			t.Errorf("%s is not taken for one of mux's own files", p)
+		}
+	}
+
+	// A hard link to the journal is the journal, also in the output
+	// directory.
+	state := config.StateDir()
+	out := defaultOutputDir()
+	for _, d := range []string{state, out} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	journal := filepath.Join(state, "activity.jsonl")
+	if err := os.WriteFile(journal, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(out, "hard")
+	if err := os.Link(journal, link); err != nil {
+		t.Skipf("no hard links here: %v", err)
+	}
+	if !insideOwnFiles(link) {
+		t.Error("a hard link to the journal in the output directory is not refused")
+	}
+	if insideOwnFiles(filepath.Join(out, "result.bin")) {
+		t.Error("a file of the output directory is refused")
+	}
+
+	// A configuration named by a relative path that is not there yet.
+	t.Chdir(root)
+	if _, err := config.Load("rel.toml"); err != nil {
+		t.Fatal(err)
+	}
+	if got := config.LoadedPath(); got != filepath.Join(root, "rel.toml") {
+		t.Fatalf("LoadedPath = %q", got)
+	}
+	if !insideOwnFiles(filepath.Join(root, "rel.toml")) {
+		t.Error("the configuration that the next start loads is not refused")
 	}
 }

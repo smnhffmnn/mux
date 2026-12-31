@@ -14,6 +14,8 @@ import (
 
 	imaplib "github.com/emersion/go-imap"
 	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/smnhffmnn/mux/internal/logging"
 )
 
 // --- Structure ---
@@ -337,7 +339,8 @@ func TestIMAPGetAttachmentToAPath(t *testing.T) {
 	}
 	uid := msgs[0]["uid"]
 	target := filepath.Join(t.TempDir(), "ablage", "angebot.pdf")
-	logged := captureLog(t)
+	entries, restore := logging.Capture()
+	defer restore()
 
 	res, errText := f.call(f.im.handleGetAttachment, map[string]any{"uid": uid, "attachment_id": "2", "folder": "Projekte", "output_file": target})
 	if errText != "" {
@@ -349,8 +352,21 @@ func TestIMAPGetAttachmentToAPath(t *testing.T) {
 	if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, attachmentPDF) {
 		t.Errorf("the file holds %d bytes (%v), want the PDF", len(got), err)
 	}
-	if !strings.Contains(logged.String(), "[output] wrote") {
-		t.Errorf("a file written to disk is logged:\n%s", logged.String())
+	written := 0
+	for _, e := range entries() {
+		if e.Component != "output" || e.Message != "file written" {
+			continue
+		}
+		written++
+		if path, _ := e.Attr("path"); path != target {
+			t.Errorf("the record names %v, want %s", path, target)
+		}
+		if n, _ := e.Attr("bytes"); n != int64(len(attachmentPDF)) {
+			t.Errorf("the record counts %v bytes, want %d", n, len(attachmentPDF))
+		}
+	}
+	if written != 1 {
+		t.Errorf("a file written to disk is logged once, got %d records", written)
 	}
 
 	if _, errText := f.call(f.im.handleGetAttachment, map[string]any{"uid": uid, "attachment_id": "2", "folder": "Projekte", "output_file": target}); !strings.Contains(errText, "already exists") {

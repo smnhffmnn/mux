@@ -6,9 +6,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -32,8 +32,18 @@ import (
 	"github.com/smnhffmnn/mux/internal/oauth"
 	"github.com/smnhffmnn/mux/internal/provisioning"
 	"github.com/smnhffmnn/mux/internal/proxy"
+	"github.com/smnhffmnn/mux/internal/redact"
 	"github.com/smnhffmnn/mux/internal/sshclient"
 	"github.com/smnhffmnn/mux/internal/tools"
+)
+
+// The components that speak from this file: the backend of the desktop UI,
+// the device-code flow and the connection tests behind the Test button. The
+// self-update logs through updateLog (update.go).
+var (
+	desktopLog  = logging.For("desktop")
+	oauthLog    = logging.For("oauth")
+	connTestLog = logging.For("test")
 )
 
 // App is the Wails v3 service struct. All exported methods become frontend bindings.
@@ -53,6 +63,10 @@ type App struct {
 
 	deviceMu      sync.Mutex
 	pendingDevice map[string]*pendingDeviceFlow
+
+	// obs is the activity journal and the telemetry of the process (set by
+	// runDesktop before the app serves).
+	obs *observability
 
 	// emitEvent sends a named event to the Wails frontend (set by main before app.Run).
 	// Nil in stdio mode.
@@ -144,7 +158,7 @@ func (a *App) registerConnectionTools(conn config.Connection) {
 	if conn.Tunnel != "" {
 		t := a.tm.Get(conn.Tunnel)
 		if t == nil {
-			log.Printf("[mux] Skipping %q: tunnel %q not available", conn.Name, conn.Tunnel)
+			desktopLog.Error("connection skipped, tunnel not available", "connection", conn.Name, "type", conn.Type, "tunnel", conn.Tunnel)
 			return
 		}
 		dialer = t
@@ -152,7 +166,7 @@ func (a *App) registerConnectionTools(conn config.Connection) {
 
 	names, closer, err := tools.RegisterConnection(a.mcpServer, conn, dialer)
 	if err != nil {
-		log.Printf("[mux] Warning: %s not available: %v", conn.Name, err)
+		desktopLog.Error("connection not available", "connection", conn.Name, "type", conn.Type, logging.Err(err))
 		return
 	}
 	a.book.record(conn.Name, names, closer)
@@ -163,8 +177,8 @@ func (a *App) registerConnectionTools(conn config.Connection) {
 // app's port — shared by hot-reload (which also serves the post-authorization
 // mount) and the test button so their transport construction cannot drift
 // apart (the test button once omitted the client credentials).
-func (a *App) oauthMount(name, url string, tokenStore *config.KeychainTokenStore) proxy.Mount {
-	return oauthProxyMount(name, url, a.port, tokenStore)
+func (a *App) oauthMount(conn config.Connection, tokenStore *config.KeychainTokenStore) proxy.Mount {
+	return oauthProxyMount(conn, a.port, tokenStore)
 }
 
 // registerProxyConnection handles hot-reload for proxy-type connections.
@@ -175,13 +189,13 @@ func (a *App) registerProxyConnection(conn config.Connection) {
 		if !tokenStore.HasToken() {
 			return
 		}
-		mount = a.oauthMount(conn.Name, conn.URL, tokenStore)
+		mount = a.oauthMount(conn, tokenStore)
 	} else {
 		// Token, custom-header, and/or no-auth mount — routed through the
 		// connection's tunnel when set (fail-closed if it's unavailable).
 		m, err := newProxyTokenMount(conn, conn.Token, a.tm)
 		if err != nil {
-			log.Printf("[mux] Skipping proxy %q: %v", conn.Name, err)
+			desktopLog.Error("proxy connection skipped", "connection", conn.Name, "type", conn.Type, logging.Err(err))
 			return
 		}
 		mount = m
@@ -190,7 +204,7 @@ func (a *App) registerProxyConnection(conn config.Connection) {
 	defer cancel()
 	names, err := proxy.RegisterMount(ctx, a.mcpServer, mount)
 	if err != nil {
-		log.Printf("[mux] Warning: proxy %s not available: %v", conn.Name, err)
+		desktopLog.Error("proxy connection not available", "connection", conn.Name, "type", conn.Type, logging.Err(err))
 		return
 	}
 	a.book.record(conn.Name, names, nil)
@@ -546,8 +560,9 @@ func (a *App) AddConnection(name, typ string) (*ConnInfo, error) {
 	a.cfg.Connections = append(a.cfg.Connections, conn)
 
 	if err := a.cfg.Save(); err != nil {
-		log.Printf("[app] Warning: could not save config file: %v", err)
+		desktopLog.Error("could not save config file", logging.Err(err))
 	}
+	desktopLog.Info("connection added", "connection", conn.Name, "type", conn.Type)
 
 	a.registerConnectionTools(conn)
 
@@ -565,7 +580,7 @@ func (a *App) AddConnection(name, typ string) (*ConnInfo, error) {
 func (a *App) invalidateOAuthTokens(connName string) {
 	config.DeleteSecret(connName + "-oauth-token")
 	config.DeleteSecret(connName + "-oauth-refresh-token")
-	log.Printf("[app] Invalidated OAuth tokens for %q (configuration changed)", connName)
+	desktopLog.Info("oauth tokens invalidated, configuration changed", "connection", connName)
 }
 
 // SaveConnection saves connection fields and returns the updated info.
@@ -756,29 +771,39 @@ func (a *App) SaveConnection(name string, fields SaveConnectionRequest) (*ConnIn
 		}
 	}
 
+	// The names of the secrets that were stored, for the log; never a value.
+	var stored []string
 	if fields.PrivateKey != "" {
 		conn.PrivateKey = fields.PrivateKey
 		if err := config.SaveSecret(conn.Name+"-private-key", fields.PrivateKey); err != nil {
-			log.Printf("[app] Warning: could not save to keychain: %v", err)
+			desktopLog.Warn("could not save secret, kept in memory until restart", "connection", conn.Name, "key", conn.Name+"-private-key", logging.Err(err))
+		} else {
+			stored = append(stored, conn.Name+"-private-key")
 		}
 	}
 	if fields.Passphrase != "" {
 		conn.Passphrase = fields.Passphrase
 		if err := config.SaveSecret(conn.Name+"-private-key-passphrase", fields.Passphrase); err != nil {
-			log.Printf("[app] Warning: could not save to keychain: %v", err)
+			desktopLog.Warn("could not save secret, kept in memory until restart", "connection", conn.Name, "key", conn.Name+"-private-key-passphrase", logging.Err(err))
+		} else {
+			stored = append(stored, conn.Name+"-private-key-passphrase")
 		}
 	}
 
 	if fields.Password != "" {
 		conn.Password = fields.Password
 		if err := config.SaveSecret(conn.Name+"-password", fields.Password); err != nil {
-			log.Printf("[app] Warning: could not save to keychain: %v", err)
+			desktopLog.Warn("could not save secret, kept in memory until restart", "connection", conn.Name, "key", conn.Name+"-password", logging.Err(err))
+		} else {
+			stored = append(stored, conn.Name+"-password")
 		}
 	}
 	if fields.Token != "" {
 		conn.Token = fields.Token
 		if err := config.SaveSecret(conn.Name+"-token", fields.Token); err != nil {
-			log.Printf("[app] Warning: could not save to keychain: %v", err)
+			desktopLog.Warn("could not save secret, kept in memory until restart", "connection", conn.Name, "key", conn.Name+"-token", logging.Err(err))
+		} else {
+			stored = append(stored, conn.Name+"-token")
 		}
 		if tp := proxy.GetTokenProvider(conn.Name); tp != nil {
 			tp.Set(fields.Token)
@@ -787,8 +812,13 @@ func (a *App) SaveConnection(name string, fields SaveConnectionRequest) (*ConnIn
 
 	if !isProvisioned {
 		if err := a.cfg.Save(); err != nil {
-			log.Printf("[app] Warning: could not save config file: %v", err)
+			desktopLog.Error("could not save config file", logging.Err(err))
 		}
+	}
+	if len(stored) > 0 {
+		desktopLog.Info("connection saved", "connection", conn.Name, "type", conn.Type, "keys", stored)
+	} else {
+		desktopLog.Info("connection saved", "connection", conn.Name, "type", conn.Type)
 	}
 
 	a.registerConnectionTools(*conn)
@@ -828,9 +858,10 @@ func (a *App) DeleteConnection(name string) error {
 	if err := a.cfg.Save(); err != nil {
 		// The connection comes back at the next start; its secrets stay
 		// with it rather than leaving it without credentials.
-		log.Printf("[app] Warning: could not save config file: %v — secrets of %q kept", err, name)
+		desktopLog.Error("could not save config file, secrets of the connection kept", "connection", name, logging.Err(err))
 		return nil
 	}
+	desktopLog.Info("connection deleted", "connection", name, "type", deleted.Type)
 	// No credential outlives its connection (same rule as connection_delete).
 	if _, err := config.DeleteConnectionSecrets(deleted.Name, a.cfg.AllConnections()); err != nil {
 		return fmt.Errorf("connection %q deleted, but its secrets were kept: %w", name, err)
@@ -867,8 +898,9 @@ func (a *App) AddTunnel(name, typ string) (*TunnelInfo, error) {
 	a.cfg.Tunnels = append(a.cfg.Tunnels, t)
 
 	if err := a.cfg.Save(); err != nil {
-		log.Printf("[app] Warning: could not save config file: %v", err)
+		desktopLog.Error("could not save config file", logging.Err(err))
 	}
+	desktopLog.Info("tunnel added", "tunnel", t.Name, "type", t.Type)
 
 	info := buildTunnelInfo(t, false)
 	return &info, nil
@@ -931,28 +963,36 @@ func (a *App) SaveTunnel(name string, fields SaveTunnelRequest) (*TunnelInfo, er
 	}
 
 	// Secrets — always saveable (even for provisioned tunnels, to allow local key override)
+	// The names of the secrets that were stored, for the log; never a value.
+	var stored []string
 	if fields.PrivateKey != "" {
 		t.PrivateKey = fields.PrivateKey
 		if err := config.SaveSecret("tunnel-"+name+"-private-key", fields.PrivateKey); err != nil {
-			log.Printf("[app] Warning: could not save tunnel private key: %v", err)
+			desktopLog.Warn("could not save secret, kept in memory until restart", "tunnel", name, "key", "tunnel-"+name+"-private-key", logging.Err(err))
+		} else {
+			stored = append(stored, "tunnel-"+name+"-private-key")
 		}
 	}
 	if fields.Passphrase != "" {
 		t.Passphrase = fields.Passphrase
 		if err := config.SaveSecret("tunnel-"+name+"-private-key-passphrase", fields.Passphrase); err != nil {
-			log.Printf("[app] Warning: could not save tunnel key passphrase: %v", err)
+			desktopLog.Warn("could not save secret, kept in memory until restart", "tunnel", name, "key", "tunnel-"+name+"-private-key-passphrase", logging.Err(err))
+		} else {
+			stored = append(stored, "tunnel-"+name+"-private-key-passphrase")
 		}
 	}
 	if fields.PresharedKey != "" {
 		t.PresharedKey = fields.PresharedKey
 		if err := config.SaveSecret("tunnel-"+name+"-preshared-key", fields.PresharedKey); err != nil {
-			log.Printf("[app] Warning: could not save tunnel preshared key: %v", err)
+			desktopLog.Warn("could not save secret, kept in memory until restart", "tunnel", name, "key", "tunnel-"+name+"-preshared-key", logging.Err(err))
+		} else {
+			stored = append(stored, "tunnel-"+name+"-preshared-key")
 		}
 	}
 
 	if !isProvisioned {
 		if err := a.cfg.Save(); err != nil {
-			log.Printf("[app] Warning: could not save config file: %v", err)
+			desktopLog.Error("could not save config file", logging.Err(err))
 		}
 	}
 
@@ -961,6 +1001,11 @@ func (a *App) SaveTunnel(name string, fields SaveTunnelRequest) (*TunnelInfo, er
 		connected = a.tm.IsUp(name)
 	}
 	info := buildTunnelInfo(*t, connected)
+	if len(stored) > 0 {
+		desktopLog.Info("tunnel saved", "tunnel", name, "type", info.Type, "keys", stored)
+	} else {
+		desktopLog.Info("tunnel saved", "tunnel", name, "type", info.Type)
+	}
 	return &info, nil
 }
 
@@ -985,13 +1030,15 @@ func (a *App) DeleteTunnel(name string) error {
 
 	a.cfg.Tunnels = newTunnels
 	if err := a.cfg.Save(); err != nil {
-		log.Printf("[app] Warning: could not save config file: %v", err)
+		desktopLog.Error("could not save config file", logging.Err(err))
 	}
 
 	// Best-effort cleanup of orphaned secrets
 	config.DeleteSecret("tunnel-" + name + "-private-key")
 	config.DeleteSecret("tunnel-" + name + "-private-key-passphrase")
 	config.DeleteSecret("tunnel-" + name + "-preshared-key")
+
+	desktopLog.Info("tunnel deleted", "tunnel", name)
 
 	return nil
 }
@@ -1064,9 +1111,9 @@ func (a *App) TestConnection(name string) *TestResult {
 	}
 
 	if conn.Tunnel != "" {
-		testLog(name, "testing %s connection (tunnel %q)", conn.Type, conn.Tunnel)
+		testLog(name, "connection test started", "type", conn.Type, "tunnel", conn.Tunnel)
 	} else {
-		testLog(name, "testing %s connection", conn.Type)
+		testLog(name, "connection test started", "type", conn.Type)
 	}
 
 	// Vault-exclusive setups: config.Load ran before the vault was unlocked,
@@ -1161,8 +1208,15 @@ func (a *App) TestConnection(name string) *TestResult {
 		}
 	}
 
-	latency := time.Since(start).Round(time.Millisecond).String()
-	testLog(name, "result: connected=%v (%s) — %s", result.Connected, latency, result.Message)
+	elapsed := time.Since(start).Round(time.Millisecond)
+	latency := elapsed.String()
+	// The outcome is the one line of a test a reader sees without asking for
+	// debug detail. The message is what the Test button shows.
+	if result.Connected {
+		connTestLog.Info("connection test passed", "connection", name, "type", conn.Type, "duration", elapsed, "result", result.Message)
+	} else {
+		connTestLog.Info("connection test failed", "connection", name, "type", conn.Type, "duration", elapsed, logging.Err(errors.New(result.Message)))
+	}
 
 	return &TestResult{
 		Connection: result.Connection,
@@ -1194,14 +1248,23 @@ func (a *App) SetupProvisioning(endpoint, token string) (*ProvisioningInfo, erro
 	if endpoint != "" {
 		defaultEp.Endpoint = endpoint
 	}
+	// The name of the secret that was stored, for the log; never its value.
+	var stored []string
 	if token != "" {
 		defaultEp.Token = token
 		if err := config.SaveSecret(defaultEp.SecretKey(), token); err != nil {
-			log.Printf("[app] Warning: could not save provisioning token to keychain: %v", err)
+			desktopLog.Warn("could not save secret, kept in memory until restart", "key", defaultEp.SecretKey(), logging.Err(err))
+		} else {
+			stored = append(stored, defaultEp.SecretKey())
 		}
 	}
 	if err := a.cfg.Save(); err != nil {
-		log.Printf("[app] Warning: could not save config file: %v", err)
+		desktopLog.Error("could not save config file", logging.Err(err))
+	}
+	if len(stored) > 0 {
+		desktopLog.Info("provisioning endpoint set", "endpoint", redact.RawURL(defaultEp.Endpoint), "keys", stored)
+	} else {
+		desktopLog.Info("provisioning endpoint set", "endpoint", redact.RawURL(defaultEp.Endpoint))
 	}
 
 	info := a.buildProvisioningInfo("Provisioning settings saved.", true)
@@ -1245,7 +1308,7 @@ func (a *App) SyncProvisioning() (*PageData, error) {
 		a.cfg.SetProvisioned(p.Name, resp.Tunnels, resp.Connections)
 		totalTunnels += len(resp.Tunnels)
 		totalConns += len(resp.Connections)
-		log.Printf("[app] Provisioning sync %q: %d tunnels, %d connections", label, len(resp.Tunnels), len(resp.Connections))
+		desktopLog.Info("provisioning endpoint synced", "provisioning", label, "tunnels", len(resp.Tunnels), "connections", len(resp.Connections))
 
 		for _, c := range resp.Connections {
 			delete(oldProvisioned, c.Name)
@@ -1259,7 +1322,7 @@ func (a *App) SyncProvisioning() (*PageData, error) {
 	// Read the list back from cfg (not resp) so keychain-supplemented secrets
 	// from SetProvisioned are in effect.
 	for name, err := range a.tm.StartMissing(a.cfg.AllTunnels()) {
-		log.Printf("[app] Provisioned tunnel %q failed to start: %v — connections using it will be skipped", name, err)
+		desktopLog.Warn("provisioned tunnel failed to start, connections using it will be skipped", "tunnel", name, logging.Err(err))
 	}
 
 	for _, conn := range toRegister {
@@ -1274,6 +1337,7 @@ func (a *App) SyncProvisioning() (*PageData, error) {
 	if len(errs) > 0 && totalConns == 0 && totalTunnels == 0 {
 		return nil, fmt.Errorf("all provisioning endpoints failed: %s", strings.Join(errs, "; "))
 	}
+	desktopLog.Info("provisioning synced", "tunnels", totalTunnels, "connections", totalConns, "failed_endpoints", len(errs))
 
 	data := a.GetPageData()
 	msg := fmt.Sprintf("Synced: %d tunnels, %d connections", totalTunnels, totalConns)
@@ -1326,7 +1390,7 @@ func (a *App) SelfUpdate() *UpdateResult {
 	}
 	exePath, _ = filepath.EvalSymlinks(exePath)
 
-	log.Printf("[update] Downloading from %s", updateURL)
+	updateLog.Info("downloading update", "url", updateURL)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -1373,7 +1437,7 @@ func (a *App) SelfUpdate() *UpdateResult {
 		return &UpdateResult{Message: fmt.Sprintf("Cannot rename update: %v", err)}
 	}
 
-	log.Printf("[update] Updated %s (%d bytes). Restart to use new version.", exePath, written)
+	updateLog.Info("update installed, restart to use the new version", "path", exePath, "bytes", written)
 	return &UpdateResult{
 		Success: true,
 		Message: fmt.Sprintf("Updated (%d KB). Restart mux to use new version.", written/1024),
@@ -1466,7 +1530,7 @@ func (a *App) StartDeviceAuth(name string) (*DeviceAuthStart, error) {
 	}
 	a.deviceMu.Unlock()
 
-	log.Printf("[oauth] Started device code flow for %s", name)
+	oauthLog.Info("device code flow started", "connection", name)
 	return &DeviceAuthStart{
 		UserCode:        result.UserCode,
 		VerificationURI: result.VerificationURI,
@@ -1536,12 +1600,12 @@ func (a *App) GetDeviceAuthStatus(name string) *DeviceAuthStatus {
 		return &DeviceAuthStatus{Message: "Device code expired. Try again."}
 	case "":
 		if err := config.SaveSecret(name+"-oauth-refresh-token", tokenResp.RefreshToken); err != nil {
-			log.Printf("[oauth] Warning: could not save refresh token: %v", err)
+			oauthLog.Error("could not save refresh token", "connection", name, "key", name+"-oauth-refresh-token", logging.Err(err))
 		}
 		a.deviceMu.Lock()
 		delete(a.pendingDevice, name)
 		a.deviceMu.Unlock()
-		log.Printf("[oauth] Device code flow successful for %s", name)
+		oauthLog.Info("device code flow completed", "connection", name)
 		return &DeviceAuthStatus{Completed: true, Message: "Successfully authenticated!"}
 	default:
 		a.deviceMu.Lock()
@@ -1559,22 +1623,17 @@ type testResponse struct {
 	Message    string
 }
 
-// testLog writes verbose test-button diagnostics to the log: tunnel
-// resolution, target endpoints, HTTP statuses. Only test runs log at this
-// detail — normal operation does not pass through these helpers — so the
-// detail is free where it matters (remote debugging) and absent elsewhere.
-func testLog(conn string, format string, args ...any) {
-	line := fmt.Sprintf("[test:%s] "+format, append([]any{conn}, args...)...)
-	// Connection names, hosts and URLs are free-form (and may come from a
-	// remote provisioning endpoint); strip control characters so no value can
-	// forge additional log lines in a file people read as ground truth.
-	line = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return ' '
-		}
-		return r
-	}, line)
-	log.Print(line)
+// testLog records one step of a connection test — tunnel resolution, target
+// endpoint, HTTP status — as a debug record of the component "test". Only
+// test runs log at this detail — normal operation does not pass through these
+// helpers — so the detail is there where it matters (remote debugging) and
+// absent elsewhere. msg is a constant; what varies goes into attrs as
+// key-value pairs. Connection names, hosts and URLs are free-form (and may
+// come from a remote provisioning endpoint): as attributes every sink encodes
+// them as values, so none can forge a line of its own in a file people read
+// as ground truth.
+func testLog(conn string, msg string, attrs ...any) {
+	connTestLog.Debug(msg, append([]any{"connection", conn}, attrs...)...)
 }
 
 // redactURL strips userinfo credentials from a URL before logging it —
@@ -1592,7 +1651,7 @@ func redactURL(raw string) string {
 // registration paths, which skip such connections instead of connecting
 // directly past the tunnel.
 func tunnelUnavailable(conn config.Connection) testResponse {
-	testLog(conn.Name, "tunnel %q not available — failing closed", conn.Tunnel)
+	testLog(conn.Name, "tunnel not available, failing closed", "tunnel", conn.Tunnel)
 	return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("tunnel %q not available", conn.Tunnel)}
 }
 
@@ -1610,7 +1669,7 @@ func (a *App) testHTTPClient(conn config.Connection, timeout time.Duration) (*ht
 		if t == nil {
 			return nil, false
 		}
-		testLog(conn.Name, "routing through tunnel %q", conn.Tunnel)
+		testLog(conn.Name, "routing through tunnel", "tunnel", conn.Tunnel)
 		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return t.DialContext(ctx, network, addr)
 		}
@@ -1630,14 +1689,14 @@ func testGet(client *http.Client, connName, url string, headers map[string]strin
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	testLog(connName, "GET %s", redactURL(url))
+	testLog(connName, "sending request", "method", http.MethodGet, "url", redactURL(url))
 	resp, err := client.Do(req)
 	if err != nil {
-		testLog(connName, "request failed: %v", err)
+		testLog(connName, "request failed", logging.Err(err))
 		return 0, err
 	}
 	resp.Body.Close()
-	testLog(connName, "HTTP %d", resp.StatusCode)
+	testLog(connName, "response received", "status", resp.StatusCode)
 	return resp.StatusCode, nil
 }
 
@@ -1652,7 +1711,7 @@ func (a *App) testMariaDB(conn config.Connection) testResponse {
 		if t == nil {
 			return tunnelUnavailable(conn)
 		}
-		testLog(conn.Name, "routing through tunnel %q", conn.Tunnel)
+		testLog(conn.Name, "routing through tunnel", "tunnel", conn.Tunnel)
 		networkName = fmt.Sprintf("wg-test-%d", time.Now().UnixNano())
 		mysql.RegisterDialContext(networkName, func(ctx context.Context, addr string) (net.Conn, error) {
 			return t.DialContext(ctx, "tcp", addr)
@@ -1661,7 +1720,7 @@ func (a *App) testMariaDB(conn config.Connection) testResponse {
 
 	dsn := fmt.Sprintf("%s:%s@%s(%s:%d)/%s?timeout=5s",
 		conn.User, conn.Password, networkName, conn.Host, conn.Port, conn.Database)
-	testLog(conn.Name, "connecting to %s:%d/%s as %s", conn.Host, conn.Port, conn.Database, conn.User)
+	testLog(conn.Name, "connecting to database", "host", conn.Host, "port", conn.Port, "database", conn.Database, "user", conn.User)
 
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
@@ -1689,11 +1748,11 @@ func (a *App) testClickHouse(conn config.Connection) testResponse {
 		if t == nil {
 			return tunnelUnavailable(conn)
 		}
-		testLog(conn.Name, "routing through tunnel %q", conn.Tunnel)
+		testLog(conn.Name, "routing through tunnel", "tunnel", conn.Tunnel)
 		dialer = t
 	}
 
-	testLog(conn.Name, "connecting to %s:%d/%s as %s", conn.Host, conn.Port, conn.Database, conn.User)
+	testLog(conn.Name, "connecting to database", "host", conn.Host, "port", conn.Port, "database", conn.Database, "user", conn.User)
 	db := tools.OpenClickHouseDB(conn, dialer)
 	defer db.Close()
 
@@ -1717,11 +1776,11 @@ func (a *App) testPostgreSQL(conn config.Connection) testResponse {
 		if t == nil {
 			return tunnelUnavailable(conn)
 		}
-		testLog(conn.Name, "routing through tunnel %q", conn.Tunnel)
+		testLog(conn.Name, "routing through tunnel", "tunnel", conn.Tunnel)
 		dialer = t
 	}
 
-	testLog(conn.Name, "connecting to %s:%d/%s as %s", conn.Host, conn.Port, conn.Database, conn.User)
+	testLog(conn.Name, "connecting to database", "host", conn.Host, "port", conn.Port, "database", conn.Database, "user", conn.User)
 	dsn := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=disable&connect_timeout=5",
 		url.QueryEscape(conn.User), url.QueryEscape(conn.Password),
 		conn.Host, conn.Port, conn.Database)
@@ -1770,7 +1829,7 @@ func (a *App) testHTTP(conn config.Connection) testResponse {
 		if t == nil {
 			return tunnelUnavailable(conn)
 		}
-		testLog(conn.Name, "routing through tunnel %q", conn.Tunnel)
+		testLog(conn.Name, "routing through tunnel", "tunnel", conn.Tunnel)
 		dialer = t
 	}
 	h, err := tools.NewHTTP(conn, dialer)
@@ -1780,13 +1839,13 @@ func (a *App) testHTTP(conn config.Connection) testResponse {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	testLog(conn.Name, "GET %s", redactURL(testURL))
+	testLog(conn.Name, "sending request", "method", http.MethodGet, "url", redactURL(testURL))
 	status, err := h.Probe(ctx, testURL)
 	if err != nil {
-		testLog(conn.Name, "probe failed: %v", err)
+		testLog(conn.Name, "probe failed", logging.Err(err))
 		return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("Connection failed: %v", err)}
 	}
-	testLog(conn.Name, "HTTP %d", status)
+	testLog(conn.Name, "response received", "status", status)
 
 	return testResponse{Connection: conn.Name, Connected: true, Message: fmt.Sprintf("Connected: HTTP %d", status)}
 }
@@ -1817,14 +1876,14 @@ func (a *App) testFirecrawl(conn config.Connection) testResponse {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+conn.Token)
 
-	testLog(conn.Name, "POST %s", redactURL(probeURL))
+	testLog(conn.Name, "sending request", "method", http.MethodPost, "url", redactURL(probeURL))
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		testLog(conn.Name, "request failed: %v", err)
+		testLog(conn.Name, "request failed", logging.Err(err))
 		return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("Connection failed: %v", err)}
 	}
 	resp.Body.Close()
-	testLog(conn.Name, "HTTP %d", resp.StatusCode)
+	testLog(conn.Name, "response received", "status", resp.StatusCode)
 
 	connected, message := tools.FirecrawlProbeResult(resp.StatusCode)
 	return testResponse{Connection: conn.Name, Connected: connected, Message: message}
@@ -1958,14 +2017,14 @@ func (a *App) testIdeogram(conn config.Connection) testResponse {
 	req.Header.Set("Api-Key", conn.Token)
 	req.Header.Set("Content-Type", "application/json")
 
-	testLog(conn.Name, "POST %s", apiURL+"/v1/ideogram-v3/generate")
+	testLog(conn.Name, "sending request", "method", http.MethodPost, "url", redactURL(apiURL+"/v1/ideogram-v3/generate"))
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		testLog(conn.Name, "request failed: %v", err)
+		testLog(conn.Name, "request failed", logging.Err(err))
 		return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("Connection failed: %v", err)}
 	}
 	resp.Body.Close()
-	testLog(conn.Name, "HTTP %d", resp.StatusCode)
+	testLog(conn.Name, "response received", "status", resp.StatusCode)
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("Authentication failed (HTTP %d) — check your API key", resp.StatusCode)}
@@ -1997,10 +2056,10 @@ func (a *App) testMicrosoftGraph(conn config.Connection) testResponse {
 		"refresh_token": {rt},
 		"scope":         {scopes},
 	}
-	testLog(conn.Name, "POST https://login.microsoftonline.com/common/oauth2/v2.0/token (refresh)")
+	testLog(conn.Name, "refreshing access token", "method", http.MethodPost, "url", "https://login.microsoftonline.com/common/oauth2/v2.0/token")
 	tokenResp, err := httpClient.PostForm("https://login.microsoftonline.com/common/oauth2/v2.0/token", form)
 	if err != nil {
-		testLog(conn.Name, "token refresh failed: %v", err)
+		testLog(conn.Name, "token refresh failed", logging.Err(err))
 		return testResponse{Connection: conn.Name, Connected: false, Message: "Token refresh failed: " + err.Error()}
 	}
 	defer tokenResp.Body.Close()
@@ -2015,12 +2074,12 @@ func (a *App) testMicrosoftGraph(conn config.Connection) testResponse {
 		return testResponse{Connection: conn.Name, Connected: false, Message: "Token refresh failed — re-authenticate"}
 	}
 
-	testLog(conn.Name, "GET https://graph.microsoft.com/v1.0/me")
+	testLog(conn.Name, "sending request", "method", http.MethodGet, "url", "https://graph.microsoft.com/v1.0/me")
 	req, _ := http.NewRequest(http.MethodGet, "https://graph.microsoft.com/v1.0/me?$select=displayName,mail", nil)
 	req.Header.Set("Authorization", "Bearer "+tok.AccessToken)
 	meResp, err := httpClient.Do(req)
 	if err != nil {
-		testLog(conn.Name, "request failed: %v", err)
+		testLog(conn.Name, "request failed", logging.Err(err))
 		return testResponse{Connection: conn.Name, Connected: false, Message: "Graph API unreachable: " + err.Error()}
 	}
 	defer meResp.Body.Close()
@@ -2046,7 +2105,7 @@ func (a *App) testGoogleTagManager(conn config.Connection) testResponse {
 		if t == nil {
 			return tunnelUnavailable(conn)
 		}
-		testLog(conn.Name, "routing through tunnel %q", conn.Tunnel)
+		testLog(conn.Name, "routing through tunnel", "tunnel", conn.Tunnel)
 		dialer = t
 	}
 
@@ -2061,7 +2120,7 @@ func (a *App) testGoogleTagManager(conn config.Connection) testResponse {
 	testLog(conn.Name, "listing GTM accounts")
 	account, err := gtm.Probe(ctx)
 	if err != nil {
-		testLog(conn.Name, "probe failed: %v", err)
+		testLog(conn.Name, "probe failed", logging.Err(err))
 		return testResponse{Connection: conn.Name, Connected: false, Message: err.Error()}
 	}
 	return testResponse{Connection: conn.Name, Connected: true, Message: "Connected: " + account}
@@ -2154,7 +2213,7 @@ func (a *App) testIMAP(conn config.Connection) testResponse {
 		if t == nil {
 			return tunnelUnavailable(conn)
 		}
-		testLog(conn.Name, "routing through tunnel %q", conn.Tunnel)
+		testLog(conn.Name, "routing through tunnel", "tunnel", conn.Tunnel)
 		dialer = t
 	}
 
@@ -2175,13 +2234,13 @@ func (a *App) testIMAP(conn config.Connection) testResponse {
 	if port == 0 {
 		port = 993 // NewIMAP's default — log the port actually dialed
 	}
-	testLog(conn.Name, "connecting to %s:%d and logging in as %s", conn.Host, port, conn.User)
+	testLog(conn.Name, "connecting and logging in", "host", conn.Host, "port", port, "user", conn.User)
 	if im.SendEnabled() {
 		smtpPort := conn.SMTPPort
 		if smtpPort == 0 {
 			smtpPort = config.DefaultSMTPPort
 		}
-		testLog(conn.Name, "sending is enabled — also signing in to %s:%d", conn.SMTPHost, smtpPort)
+		testLog(conn.Name, "sending is enabled, also signing in to the SMTP server", "host", conn.SMTPHost, "port", smtpPort)
 	}
 	if err := im.Verify(ctx); err != nil {
 		return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("IMAP check failed: %v", err)}
@@ -2207,7 +2266,7 @@ func (a *App) testNylas(conn config.Connection) testResponse {
 		if t == nil {
 			return tunnelUnavailable(conn)
 		}
-		testLog(conn.Name, "routing through tunnel %q", conn.Tunnel)
+		testLog(conn.Name, "routing through tunnel", "tunnel", conn.Tunnel)
 		dialer = t
 	}
 	ny, err := tools.NewNylas(conn, dialer)
@@ -2218,11 +2277,11 @@ func (a *App) testNylas(conn config.Connection) testResponse {
 	defer cancel()
 	switch {
 	case ny.ApplicationMode():
-		testLog(conn.Name, "listing the application's grants at %s", config.NylasBaseURL(conn.Region))
+		testLog(conn.Name, "listing the application's grants", "url", config.NylasBaseURL(conn.Region))
 	case conn.GrantID != "":
-		testLog(conn.Name, "reading grant %s at %s", conn.GrantID, config.NylasBaseURL(conn.Region))
+		testLog(conn.Name, "reading the grant", "grant", conn.GrantID, "url", config.NylasBaseURL(conn.Region))
 	default:
-		testLog(conn.Name, "looking up the grant of %s at %s", conn.User, config.NylasBaseURL(conn.Region))
+		testLog(conn.Name, "looking up the grant of the mailbox", "user", conn.User, "url", config.NylasBaseURL(conn.Region))
 	}
 	info, err := ny.Verify(ctx)
 	if err != nil {
@@ -2307,14 +2366,14 @@ func (a *App) testMeilisearch(conn config.Connection) testResponse {
 		req.Header.Set("Authorization", "Bearer "+conn.Token)
 	}
 
-	testLog(conn.Name, "POST %s", searchURL)
+	testLog(conn.Name, "sending request", "method", http.MethodPost, "url", redactURL(searchURL))
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		testLog(conn.Name, "request failed: %v", err)
+		testLog(conn.Name, "request failed", logging.Err(err))
 		return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("Connection failed: %v", err)}
 	}
 	resp.Body.Close()
-	testLog(conn.Name, "HTTP %d", resp.StatusCode)
+	testLog(conn.Name, "response received", "status", resp.StatusCode)
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("Authentication failed (HTTP %d) — check your API key", resp.StatusCode)}
@@ -2362,7 +2421,7 @@ func (a *App) testSupabase(conn config.Connection) testResponse {
 		if t == nil {
 			return tunnelUnavailable(conn)
 		}
-		testLog(conn.Name, "routing through tunnel %q", conn.Tunnel)
+		testLog(conn.Name, "routing through tunnel", "tunnel", conn.Tunnel)
 		dialer = t
 	}
 	sb, err := tools.NewSupabase(conn, dialer)
@@ -2371,7 +2430,7 @@ func (a *App) testSupabase(conn config.Connection) testResponse {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	testLog(conn.Name, "GET /v1/projects/%s", conn.ProjectRef)
+	testLog(conn.Name, "sending request", "method", http.MethodGet, "path", "/v1/projects/"+conn.ProjectRef)
 	p, err := sb.Verify(ctx)
 	if err != nil {
 		return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("Supabase check failed: %v", err)}
@@ -2397,7 +2456,7 @@ func (a *App) testHetznerCloud(conn config.Connection) testResponse {
 		if t == nil {
 			return tunnelUnavailable(conn)
 		}
-		testLog(conn.Name, "routing through tunnel %q", conn.Tunnel)
+		testLog(conn.Name, "routing through tunnel", "tunnel", conn.Tunnel)
 		dialer = t
 	}
 	hc, err := tools.NewHetznerCloud(conn, dialer)
@@ -2406,7 +2465,7 @@ func (a *App) testHetznerCloud(conn config.Connection) testResponse {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	testLog(conn.Name, "GET /v1/servers and /v1/zones at %s", conn.URL)
+	testLog(conn.Name, "listing servers and zones", "url", redactURL(conn.URL))
 	info, err := hc.Verify(ctx)
 	if err != nil {
 		return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("Hetzner Cloud check failed: %v", err)}
@@ -2443,7 +2502,7 @@ func (a *App) testBunq(conn config.Connection) testResponse {
 		if t == nil {
 			return tunnelUnavailable(conn)
 		}
-		testLog(conn.Name, "routing through tunnel %q", conn.Tunnel)
+		testLog(conn.Name, "routing through tunnel", "tunnel", conn.Tunnel)
 		dialer = t
 	}
 	bq, err := tools.NewBunq(conn, dialer)
@@ -2452,7 +2511,7 @@ func (a *App) testBunq(conn config.Connection) testResponse {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	testLog(conn.Name, "signing in at %s and listing the accounts", conn.URL)
+	testLog(conn.Name, "signing in and listing the accounts", "url", redactURL(conn.URL))
 	info, err := bq.Verify(ctx)
 	if err != nil {
 		return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("bunq check failed: %v", err)}
@@ -2489,14 +2548,14 @@ func (a *App) testYouTrackREST(conn config.Connection) testResponse {
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+conn.Token)
-	testLog(conn.Name, "GET %s", redactURL(url))
+	testLog(conn.Name, "sending request", "method", http.MethodGet, "url", redactURL(url))
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		testLog(conn.Name, "request failed: %v", err)
+		testLog(conn.Name, "request failed", logging.Err(err))
 		return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("Connection failed: %v", err)}
 	}
 	defer resp.Body.Close()
-	testLog(conn.Name, "HTTP %d", resp.StatusCode)
+	testLog(conn.Name, "response received", "status", resp.StatusCode)
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("Authentication failed (HTTP %d) — check your permanent token", resp.StatusCode)}
@@ -2539,7 +2598,7 @@ func (a *App) testSSH(conn config.Connection) testResponse {
 		if t == nil {
 			return tunnelUnavailable(conn)
 		}
-		testLog(conn.Name, "routing through tunnel %q", conn.Tunnel)
+		testLog(conn.Name, "routing through tunnel", "tunnel", conn.Tunnel)
 		dialer = t
 	}
 	client, err := sshclient.New(sshclient.Config{
@@ -2551,7 +2610,6 @@ func (a *App) testSSH(conn config.Connection) testResponse {
 		HostKey: sshclient.HostKeyPolicy{Pinned: conn.HostKey, KnownHosts: sshclient.DefaultKnownHostsFiles(config.Dir())},
 		Dialer:  dialer,
 		Timeout: 10 * time.Second,
-		Logf:    func(format string, args ...any) { testLog(conn.Name, format, args...) },
 	})
 	if err != nil {
 		return testResponse{Connection: conn.Name, Connected: false, Message: err.Error()}
@@ -2585,22 +2643,22 @@ func (a *App) testTokenProxy(conn config.Connection) testResponse {
 
 	mount, err := newProxyTokenMount(conn, conn.Token, a.tm)
 	if err != nil {
-		testLog(conn.Name, "not probing: %v", err)
+		testLog(conn.Name, "not probing", logging.Err(err))
 		return testResponse{Connection: conn.Name, Connected: false, Message: err.Error()}
 	}
 	if conn.Tunnel != "" {
-		testLog(conn.Name, "routing through tunnel %q", conn.Tunnel)
+		testLog(conn.Name, "routing through tunnel", "tunnel", conn.Tunnel)
 	}
 
 	switch {
 	case conn.Token == "":
-		testLog(conn.Name, "probing MCP server %s (no token)", redactURL(conn.URL))
+		testLog(conn.Name, "probing MCP server", "url", redactURL(conn.URL), "auth", "none")
 	case conn.TokenScheme == config.TokenSchemeBasic:
-		testLog(conn.Name, "probing MCP server %s (auth: basic, suffix %q)", redactURL(conn.URL), conn.BasicSuffix)
+		testLog(conn.Name, "probing MCP server", "url", redactURL(conn.URL), "auth", "basic", "basic_suffix", conn.BasicSuffix)
 	case conn.TokenHeader != "":
-		testLog(conn.Name, "probing MCP server %s (auth: header %s)", redactURL(conn.URL), conn.TokenHeader)
+		testLog(conn.Name, "probing MCP server", "url", redactURL(conn.URL), "auth", "header", "header", conn.TokenHeader)
 	default:
-		testLog(conn.Name, "probing MCP server %s (auth: bearer)", redactURL(conn.URL))
+		testLog(conn.Name, "probing MCP server", "url", redactURL(conn.URL), "auth", "bearer")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -2608,7 +2666,7 @@ func (a *App) testTokenProxy(conn config.Connection) testResponse {
 
 	res, err := proxy.Probe(ctx, mount)
 	if err != nil {
-		testLog(conn.Name, "probe failed: %v", err)
+		testLog(conn.Name, "probe failed", logging.Err(err))
 		return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("Connection failed: %v", err)}
 	}
 	return probeResponse(conn.Name, res)
@@ -2627,10 +2685,10 @@ func (a *App) testOAuthProxy(conn config.Connection) testResponse {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	testLog(conn.Name, "probing MCP server %s (auth: OAuth)", redactURL(conn.URL))
-	res, err := proxy.Probe(ctx, a.oauthMount(conn.Name, conn.URL, tokenStore))
+	testLog(conn.Name, "probing MCP server", "url", redactURL(conn.URL), "auth", "oauth")
+	res, err := proxy.Probe(ctx, a.oauthMount(conn, tokenStore))
 	if err != nil {
-		testLog(conn.Name, "probe failed: %v", err)
+		testLog(conn.Name, "probe failed", logging.Err(err))
 		return testResponse{Connection: conn.Name, Connected: false, Message: fmt.Sprintf("Connection failed: %v", err)}
 	}
 	return probeResponse(conn.Name, res)

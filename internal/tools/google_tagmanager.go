@@ -15,6 +15,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 const (
@@ -51,7 +52,7 @@ func NewGoogleTagManager(conn config.Connection, dialer Dialer) (*GoogleTagManag
 	}
 
 	client := &http.Client{
-		Transport: transport,
+		Transport: telemetry.Transport(transport),
 		Timeout:   60 * time.Second,
 	}
 	google, err := newGoogleTokenSource(conn.Name, conn.Token, gtmScopes, client)
@@ -82,6 +83,7 @@ func (g *GoogleTagManager) Tools() []ToolDef {
 				mcp.WithDescription("List all GTM accounts accessible by the service account."),
 			),
 			Handler: g.handleListAccounts,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("list_containers",
@@ -89,6 +91,7 @@ func (g *GoogleTagManager) Tools() []ToolDef {
 				mcp.WithString("account_id", mcp.Required(), mcp.Description("GTM account ID (e.g. '6088254685')")),
 			),
 			Handler: g.handleListContainers,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("list_workspaces",
@@ -96,6 +99,7 @@ func (g *GoogleTagManager) Tools() []ToolDef {
 				mcp.WithString("container_path", mcp.Required(), mcp.Description("Container path: accounts/{account_id}/containers/{container_id}")),
 			),
 			Handler: g.handleListWorkspaces,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("list_tags",
@@ -103,6 +107,7 @@ func (g *GoogleTagManager) Tools() []ToolDef {
 				mcp.WithString("workspace_path", mcp.Required(), mcp.Description("Workspace path: accounts/{id}/containers/{id}/workspaces/{id}")),
 			),
 			Handler: g.handleListTags,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("create_tag",
@@ -111,6 +116,7 @@ func (g *GoogleTagManager) Tools() []ToolDef {
 				mcp.WithString("tag_body", mcp.Required(), mcp.Description("JSON object with tag definition (name, type, parameter[], firingTriggerId[], etc.)")),
 			),
 			Handler: g.handleCreateTag,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("update_tag",
@@ -119,6 +125,7 @@ func (g *GoogleTagManager) Tools() []ToolDef {
 				mcp.WithString("tag_body", mcp.Required(), mcp.Description("JSON object with updated tag definition")),
 			),
 			Handler: g.handleUpdateTag,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("delete_tag",
@@ -126,6 +133,7 @@ func (g *GoogleTagManager) Tools() []ToolDef {
 				mcp.WithString("tag_path", mcp.Required(), mcp.Description("Tag path: accounts/{id}/containers/{id}/workspaces/{id}/tags/{tag_id}")),
 			),
 			Handler: g.handleDeleteTag,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("list_triggers",
@@ -133,6 +141,7 @@ func (g *GoogleTagManager) Tools() []ToolDef {
 				mcp.WithString("workspace_path", mcp.Required(), mcp.Description("Workspace path: accounts/{id}/containers/{id}/workspaces/{id}")),
 			),
 			Handler: g.handleListTriggers,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("create_trigger",
@@ -141,6 +150,7 @@ func (g *GoogleTagManager) Tools() []ToolDef {
 				mcp.WithString("trigger_body", mcp.Required(), mcp.Description("JSON object with trigger definition (name, type, customEventFilter[], etc.)")),
 			),
 			Handler: g.handleCreateTrigger,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("list_variables",
@@ -148,6 +158,7 @@ func (g *GoogleTagManager) Tools() []ToolDef {
 				mcp.WithString("workspace_path", mcp.Required(), mcp.Description("Workspace path: accounts/{id}/containers/{id}/workspaces/{id}")),
 			),
 			Handler: g.handleListVariables,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("create_variable",
@@ -156,6 +167,7 @@ func (g *GoogleTagManager) Tools() []ToolDef {
 				mcp.WithString("variable_body", mcp.Required(), mcp.Description("JSON object with variable definition (name, type, parameter[], etc.)")),
 			),
 			Handler: g.handleCreateVariable,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("create_version",
@@ -165,6 +177,7 @@ func (g *GoogleTagManager) Tools() []ToolDef {
 				mcp.WithString("notes", mcp.Description("Version description/notes")),
 			),
 			Handler: g.handleCreateVersion,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("publish_version",
@@ -172,6 +185,7 @@ func (g *GoogleTagManager) Tools() []ToolDef {
 				mcp.WithString("version_path", mcp.Required(), mcp.Description("Version path: accounts/{id}/containers/{id}/versions/{version_id}")),
 			),
 			Handler: g.handlePublishVersion,
+			Access:  AccessWrite,
 		},
 	}
 }

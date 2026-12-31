@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
 	"mime"
 	"os"
 	"path"
@@ -22,6 +21,7 @@ import (
 	"github.com/smnhffmnn/mux/internal/blob"
 	"github.com/smnhffmnn/mux/internal/config"
 	"github.com/smnhffmnn/mux/internal/sshclient"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // File copies for the ssh connection type, over the SFTP subsystem.
@@ -124,7 +124,7 @@ func (s *SSH) copyWithDeadline(ctx context.Context, sc *sftpConn, copy func() (i
 	select {
 	case r = <-done:
 	case <-time.After(sshKillGrace):
-		log.Printf("[ssh] %s: sftp did not stop on close, dropping the connection", s.name)
+		sshLog.WarnContext(ctx, "sftp did not stop on close, dropping the connection", "connection", s.name)
 		s.client.Invalidate(sc.ssh)
 		r = <-done
 	}
@@ -154,7 +154,7 @@ func (s *SSH) handleDownload(ctx context.Context, req mcp.CallToolRequest) (*mcp
 		if outPath, err = blobTempPath("output_file"); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-	} else if outPath, err = validateOutputFile(outputFile); err != nil {
+	} else if outPath, err = validateOutputFile(ctx, outputFile); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
@@ -182,10 +182,13 @@ func (s *SSH) handleDownload(ctx context.Context, req mcp.CallToolRequest) (*mcp
 	if copyErr != nil {
 		entry.Error = copyErr.Error()
 	}
-	sshAudit.record(entry)
+	recordSSH(ctx, entry)
 
 	if copyErr != nil {
 		return mcp.NewToolResultError(copyErr.Error()), nil
+	}
+	if !toBlob {
+		recordFileWritten(ctx, outPath, n)
 	}
 	return mcp.NewToolResultText(fmt.Sprintf("Downloaded %s:%s → %s (%d bytes, %s)",
 		s.client.Target(), remotePath, shown, n, time.Since(start).Round(time.Millisecond))), nil
@@ -288,6 +291,9 @@ func (s *SSH) handleUpload(ctx context.Context, req mcp.CallToolRequest) (*mcp.C
 		if !filepath.IsAbs(local) {
 			return mcp.NewToolResultError(fmt.Sprintf("file_path must be an absolute path: %s", filePath)), nil
 		}
+		if insideOwnFiles(local) {
+			return telemetry.Refuse(ctx, telemetry.RefusedPath, errOwnFiles("file_path", local).Error()), nil
+		}
 	} else {
 		shown = blobDisplay(blobInfo)
 	}
@@ -312,7 +318,7 @@ func (s *SSH) handleUpload(ctx context.Context, req mcp.CallToolRequest) (*mcp.C
 	if copyErr != nil {
 		entry.Error = copyErr.Error()
 	}
-	sshAudit.record(entry)
+	recordSSH(ctx, entry)
 
 	if copyErr != nil {
 		return mcp.NewToolResultError(copyErr.Error()), nil

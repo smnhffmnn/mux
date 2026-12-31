@@ -12,6 +12,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 const openaiMaxBody = 512 * 1024 // 512 KB
@@ -74,7 +75,7 @@ func NewOpenAI(conn config.Connection, dialer Dialer) (*OpenAI, error) {
 
 	return &OpenAI{
 		client: &http.Client{
-			Transport: transport,
+			Transport: telemetry.Transport(transport),
 			Timeout:   60 * time.Second,
 		},
 		baseURL: baseURL,
@@ -130,10 +131,12 @@ func (o *OpenAI) Tools() []ToolDef {
 				mcp.WithString("output_file", mcp.Description(outputFileDesc)),
 			),
 			Handler: o.handleGet,
+			Access:  AccessRead,
 		},
 		{
 			Tool:    mcp.NewTool("request", requestOpts...),
 			Handler: o.handleRequest,
+			Access:  AccessWrite,
 		},
 	}
 }
@@ -176,7 +179,7 @@ func (o *OpenAI) doRequest(ctx context.Context, method string, req mcp.CallToolR
 	// race); this is only the early exit. It runs before newBodyRequest opens
 	// the upload file, so the early return leaks no file handle.
 	if outputFile := req.GetString("output_file", ""); outputFile != "" {
-		if _, err := validateOutputFile(outputFile); err != nil {
+		if _, err := validateOutputFile(ctx, outputFile); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 	}

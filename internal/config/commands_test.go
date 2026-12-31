@@ -1,7 +1,10 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -156,5 +159,44 @@ func TestSetProvisioned_SSHSecretsFromStore(t *testing.T) {
 	tuns := cfg.ProvisionedTunnels()
 	if len(tuns) != 1 || tuns[0].PrivateKey != "TPEM" || tuns[0].Passphrase != "tpp" {
 		t.Fatalf("provisioned ssh tunnel did not pick up its secrets: %+v", tuns)
+	}
+}
+
+// The key the documentation names for the collector's credential has to be
+// one secret_set accepts.
+func TestValidSecretKey_TelemetryHeaders(t *testing.T) {
+	if !ValidSecretKey(TelemetryHeadersSecret) {
+		t.Errorf("%q should be valid", TelemetryHeadersSecret)
+	}
+}
+
+// Saving a configuration that says nothing about the log must not add a
+// [log] section to it.
+func TestSaveWritesNoEmptySections(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("[server]\nport = 7863\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+	saved, _ := os.ReadFile(path)
+	for _, section := range []string{"[log]", "[activity]", "[telemetry]"} {
+		if strings.Contains(string(saved), section) {
+			t.Errorf("the saved configuration holds an empty %s:\n%s", section, saved)
+		}
+	}
+	// What is set survives.
+	cfg.Log = &LogConfig{Level: "debug", Levels: map[string]string{"wireguard": "warn"}}
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+	again, err := Load(path)
+	if log := again.LogSettings(); err != nil || log.Level != "debug" || log.Levels["wireguard"] != "warn" {
+		t.Errorf("after a round trip: %+v, %v", log, err)
 	}
 }

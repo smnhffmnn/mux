@@ -20,6 +20,27 @@ port = 7700                                  # HTTP port (always localhost, for 
 # max_total = "1GiB"                         # all blobs together, on disk
 # max_blob = "256MiB"                        # one blob, or one unpacked tree
 
+# --- Log, activity and telemetry (optional) ---
+# What mux records and where it goes. See docs/observability.md.
+# [log]
+# level = "info"                             # debug, info, warn, error
+# stderr_format = "text"                     # text or json; the files are always JSON Lines
+# max_size = "10MB"                          # per file: mux.log and activity.jsonl
+# max_files = 4                              # rotated generations kept per file
+#
+# [log.levels]                               # a level of its own for single components
+# wireguard = "debug"
+#
+# [activity]
+# arguments = "names"                        # how much of tool arguments is recorded: names, summary or full
+# log = true                                 # one line per tool call in the diagnostic log
+#
+# [telemetry]
+# endpoint = "https://collector.example.com:4318"   # OTLP/HTTP base URL, or "env"; unset = no export
+# traces = true                              # tool calls and their operations
+# logs = true                                # the diagnostic log
+# content = false                            # also export arguments, command lines and error texts
+
 # --- Encrypted Vault (optional) ---
 # Hardware-security-grade secret storage with WebAuthn/FIDO2 unlock.
 # When enabled, secrets are encrypted at rest with AES-256-GCM.

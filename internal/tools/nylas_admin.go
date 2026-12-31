@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // Administration of the Nylas application — application mode only, where the
@@ -28,32 +30,32 @@ func (n *Nylas) adminReadTools() []ToolDef {
 			Tool: mcp.NewTool("get_grant",
 				mcp.WithDescription("Read one grant (connected mailbox) of the application in full: address, aliases, provider, status, scope, settings, timestamps. Works on invalid grants too — the status says why a mailbox's tools fail."),
 				mcp.WithString("mailbox", mcp.Required(), mcp.Description("The grant's address or id (list_mailboxes without mailbox lists them)")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: n.handleGetGrant,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("list_connectors",
 				mcp.WithDescription("List the application's connectors — one per provider (google, microsoft, imap, …): how Nylas authenticates mailboxes of that provider. A provider without a connector cannot be connected."),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: n.handleListConnectors,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("list_webhooks",
 				mcp.WithDescription("List the application's webhook subscriptions as Nylas reports them (id, trigger types, URL, status, notification addresses). Secrets are never included."),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: n.handleListWebhooks,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("api_get",
 				mcp.WithDescription("Raw GET against the Nylas API — any /v3/… path, including the query string (grants/{id}/calendars, events and contacts, applications, webhooks/{id}, …). The JSON comes back as is, under the key's rights. Paths are written plain (no percent-encoding, no . or .. segments). The mail tools remain the way to read mail: they carry the ball position and the conversation shape."),
 				mcp.WithString("path", mcp.Required(), mcp.Description("Path starting with /v3/, including the query string")),
 				mcp.WithString("output_file", mcp.Description("Save the response instead of returning it inline: \"blob\" for a blob you fetch from mux, or an absolute path (supports ~) where you and mux share a disk")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: n.handleAPIGet,
+			Access:  AccessRead,
 		},
 	}
 }
@@ -69,6 +71,7 @@ func (n *Nylas) adminWriteTools() []ToolDef {
 				mcp.WithDestructiveHintAnnotation(true),
 			),
 			Handler: n.handleDeleteGrant,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("api_request",
@@ -79,6 +82,7 @@ func (n *Nylas) adminWriteTools() []ToolDef {
 				mcp.WithDestructiveHintAnnotation(true),
 			),
 			Handler: n.handleAPIRequest,
+			Access:  AccessWrite,
 		},
 	}
 }
@@ -279,6 +283,17 @@ func (n *Nylas) nylasAPIPath(raw string) (fullURL, cleaned string, err error) {
 	return full.String(), cleaned, nil
 }
 
+// nylasAPIPathRefused is the result for a path nylasAPIPath did not take. The
+// pass-through is confined to plain paths under /v3/ on the API's own host,
+// so a path outside that is refused by rule; a call without a path is merely
+// missing an argument.
+func nylasAPIPathRefused(ctx context.Context, raw string, err error) *mcp.CallToolResult {
+	if strings.TrimSpace(raw) == "" {
+		return mcp.NewToolResultError(err.Error())
+	}
+	return telemetry.Refuse(ctx, telemetry.RefusedPolicy, err.Error())
+}
+
 // refuseAPIRequest applies the send gates to a pass-through write: the
 // message sends are never passed through; the calendar writes that mail
 // participants only with allow_send (or with notify_participants=false).
@@ -323,11 +338,11 @@ func (n *Nylas) handleAPIGet(ctx context.Context, req mcp.CallToolRequest) (*mcp
 	p, _ := req.RequireString("path")
 	u, _, err := n.nylasAPIPath(p)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return nylasAPIPathRefused(ctx, p, err), nil
 	}
 	outputFile := req.GetString("output_file", "")
 	if outputFile != "" {
-		if _, err := validateOutputFile(outputFile); err != nil {
+		if _, err := validateOutputFile(ctx, outputFile); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 	}
@@ -352,11 +367,11 @@ func (n *Nylas) handleAPIRequest(ctx context.Context, req mcp.CallToolRequest) (
 	p, _ := req.RequireString("path")
 	u, cleaned, err := n.nylasAPIPath(p)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return nylasAPIPathRefused(ctx, p, err), nil
 	}
 	_, rawQuery, _ := strings.Cut(u, "?")
 	if err := n.refuseAPIRequest(method, cleaned, rawQuery); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return telemetry.Refuse(ctx, telemetry.RefusedPolicy, err.Error()), nil
 	}
 	body, err := stringArg(req, "body")
 	if err != nil {

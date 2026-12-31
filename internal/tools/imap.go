@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"html"
 	"io"
-	"log"
 	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
@@ -28,6 +27,9 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
+	"github.com/smnhffmnn/mux/internal/redact"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 const (
@@ -56,6 +58,8 @@ Draft creation saves to the Drafts folder and returns a draft_id (the draft's Me
 // connection may send (allow_send with smtp_host).
 const IMAPSendInstructions = `Sending is enabled: send_draft sends a draft by its draft_id; send_message, reply_send and forward_send compose and send in one step.
 Sent mail cannot be recalled. sent=true means the SMTP server accepted the message — never send it again, even when warnings report that the Sent copy or the draft cleanup failed.`
+
+var imapLog = logging.For("imap")
 
 // IMAP wraps an IMAP mailbox as MCP tools with conversation threading.
 type IMAP struct {
@@ -148,18 +152,18 @@ func (im *IMAP) Tools() []ToolDef {
 				mcp.WithNumber("limit", mcp.Description("Max conversations to return (default: 20)")),
 				mcp.WithNumber("offset", mcp.Description("Skip this many of the newest messages before reading the 200-message window (default: 0). Counts messages, not conversations — a thread can appear on two adjacent pages.")),
 				mcp.WithString("folder", mcp.Description("Folder to list, as list_mailboxes names it (default: the inbox)")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: im.handleListConversations,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("get_conversation",
 				mcp.WithDescription("Get all messages of a conversation in one folder with their text. Each message carries its uid — valid in this folder only; pass the same folder with it to the other tools — and its attachments (id, filename, contentType, size as transferred); fetch one with get_attachment. A message whose text is missing, incomplete or longer than what is shown says so in contentError."),
 				mcp.WithString("conversation_id", mcp.Required(), mcp.Description("Conversation ID")),
 				folder,
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: im.handleGetConversation,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("search_messages",
@@ -167,25 +171,25 @@ func (im *IMAP) Tools() []ToolDef {
 				mcp.WithString("query", mcp.Required(), mcp.Description("Search text (searched in subject and body)")),
 				mcp.WithNumber("limit", mcp.Description("Max conversations to return (default: 25)")),
 				mcp.WithString("folder", mcp.Description("Folder to search, as list_mailboxes names it (default: the inbox)")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: im.handleSearchMessages,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("list_mailboxes",
 				mcp.WithDescription("List all folders of the account with their message and unseen counts, their hierarchy delimiter and the attributes the server gives them (\\Drafts, \\Sent, \\Trash, \\Archive mark the folders with a role)."),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: im.handleListMailboxes,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("list_attachments",
 				mcp.WithDescription("List the attachments of a message: id, filename, content type, size as transferred, inline flag. get_conversation reports the same list per message."),
 				mcp.WithNumber("uid", mcp.Required(), mcp.Description("UID of the message, from list_conversations (latestMessage.uid) or get_conversation in the same folder")),
 				mcp.WithString("folder", mcp.Description("Folder the message lies in, as list_mailboxes names it (default: the inbox)")),
-				mcp.WithReadOnlyHintAnnotation(true),
 			),
 			Handler: im.handleListAttachments,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("get_attachment",
@@ -194,12 +198,14 @@ func (im *IMAP) Tools() []ToolDef {
 				mcp.WithString("attachment_id", mcp.Required(), mcp.Description("Attachment id from get_conversation or list_attachments (the part's number in the message, e.g. \"2\" or \"1.2\")")),
 				mcp.WithString("folder", mcp.Description("Folder the message lies in, as list_mailboxes names it (default: the inbox)")),
 				mcp.WithString("output_file", mcp.Description("Save the attachment instead of returning a blob: an absolute path on the machine running mux (~/ expands to the home directory) — it must not exist, missing directories are created — or \"blob\" for a blob you fetch from mux.")),
-				// No read-only hint: with output_file the tool writes a file
-				// whose content a mail's sender chose. It adds one and never
-				// overwrites, so it is not destructive either.
+				// The tool reads the mailbox and changes nothing in it. With
+				// output_file it writes a file whose content a mail's sender
+				// chose; that file is recorded with the call (writeOutputFile).
+				// It adds one and never overwrites, so it is not destructive.
 				mcp.WithDestructiveHintAnnotation(false),
 			),
 			Handler: im.handleGetAttachment,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("archive_conversation",
@@ -208,6 +214,7 @@ func (im *IMAP) Tools() []ToolDef {
 				folder,
 			),
 			Handler: im.handleArchiveConversation,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("delete_conversation",
@@ -216,6 +223,7 @@ func (im *IMAP) Tools() []ToolDef {
 				folder,
 			),
 			Handler: im.handleDeleteConversation,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("move_conversation",
@@ -226,6 +234,7 @@ func (im *IMAP) Tools() []ToolDef {
 				mcp.WithBoolean("create", mcp.Description("Create the target folder when it does not exist (default: false)")),
 			),
 			Handler: im.handleMoveConversation,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("create_folder",
@@ -234,6 +243,7 @@ func (im *IMAP) Tools() []ToolDef {
 				mcp.WithDestructiveHintAnnotation(false),
 			),
 			Handler: im.handleCreateFolder,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("delete_folder",
@@ -242,6 +252,7 @@ func (im *IMAP) Tools() []ToolDef {
 				mcp.WithDestructiveHintAnnotation(true),
 			),
 			Handler: im.handleDeleteFolder,
+			Access:  AccessWrite,
 		},
 	}
 	tools = append(tools, im.draftTools()...)
@@ -343,12 +354,15 @@ func (c deadlineTolerant) SetWriteDeadline(t time.Time) error {
 func (im *IMAP) Verify(ctx context.Context) error {
 	return im.session(ctx, func(*imapclient.Client) error {
 		if im.smtp != nil {
+			ctx, op := telemetry.StartMail(ctx, "smtp", im.smtp.host, im.smtp.port)
 			sc, err := im.dialSMTP(ctx)
 			if err != nil {
+				op.End(err)
 				return err
 			}
 			defer sc.close()
 			_ = sc.Quit()
+			op.End(nil)
 		}
 		return nil
 	})
@@ -371,8 +385,15 @@ func (im *IMAP) withClient(ctx context.Context, fn func(*imapclient.Client) (*mc
 	return res, fnErr
 }
 
-// session connects, logs in, runs fn and logs out.
-func (im *IMAP) session(ctx context.Context, fn func(*imapclient.Client) error) error {
+// session connects, logs in, runs fn and logs out. It is the one place a
+// session with the IMAP server begins and ends, so it is where the session is
+// recorded: one operation per use, from the dial to the logout, failed when
+// the server could not be reached or signed in to — or when fn failed.
+func (im *IMAP) session(ctx context.Context, fn func(*imapclient.Client) error) (err error) {
+	ctx, op := telemetry.StartMail(ctx, "imap", im.host, im.port)
+	// Registered first, so it runs last: after the logout and the release.
+	defer func() { op.End(err) }()
+
 	c, release, err := im.connect(ctx)
 	if err != nil {
 		return fmt.Errorf("IMAP connect failed: %w", err)
@@ -414,7 +435,7 @@ func awaited[T any](c *imapclient.Client, call func() (T, error)) (T, error) {
 		// the process, past the recovery every tool call runs under.
 		defer func() {
 			if r := recover(); r != nil {
-				log.Printf("[imap] panic in a call to the IMAP library: %v\n%s", r, debug.Stack())
+				imapLog.Error("panic in a call to the IMAP library", "panic", redact.Text(fmt.Sprint(r), 300), "stack", string(debug.Stack()))
 				var zero T
 				done <- outcome{zero, fmt.Errorf("internal error in the IMAP library: %v", r)}
 			}
@@ -1086,12 +1107,16 @@ func (im *IMAP) handleGetConversation(ctx context.Context, req mcp.CallToolReque
 		}
 		contents, err := fetchContents(c, uids)
 		if err != nil {
-			log.Printf("[imap] Warning: body fetch partially failed: %v", err)
+			im.logger().WarnContext(ctx, "body fetch partially failed", logging.Err(err))
 		}
 
 		var fullMsgs []imapMessageFull
+		cut := 0
 		for _, m := range thread {
 			content, fetched := contents[m.UID]
+			if content.cut {
+				cut++
+			}
 			// Said in the result: an empty or shortened body would read
 			// as what the message says.
 			contentError := content.incomplete
@@ -1116,6 +1141,10 @@ func (im *IMAP) handleGetConversation(ctx context.Context, req mcp.CallToolReque
 				IsFlagged:    hasFlag(m.Flags, imaplib.FlaggedFlag),
 				Attachments:  content.attachments,
 			})
+		}
+		if cut > 0 {
+			// Each of them says so in its contentError.
+			telemetry.Truncated(ctx, fmt.Sprintf("text of %d message(s) at %d KiB or %d text parts", cut, imapTextMaxSize>>10, imapMaxTextParts))
 		}
 
 		return imapJSONResult(fullMsgs)

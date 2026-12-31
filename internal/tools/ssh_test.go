@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/smnhffmnn/mux/internal/logging"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -13,9 +15,11 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/smnhffmnn/mux/internal/activity"
 	"github.com/smnhffmnn/mux/internal/config"
 	"github.com/smnhffmnn/mux/internal/sshclient"
 	"github.com/smnhffmnn/mux/internal/sshclient/sshtest"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 func TestShellQuote(t *testing.T) {
@@ -118,10 +122,18 @@ func TestCommandPolicy(t *testing.T) {
 	}
 }
 
-// newTestSSH wires an SSH connection type against the in-process server.
+// newTestSSH wires an SSH connection type against the in-process server. The
+// test gets an activity journal of its own — the audit trail of the type —,
+// and the tools are declared the way a registration declares them, so the
+// calls made through call are recorded as calls of the connection "box".
 func newTestSSH(t *testing.T, conn config.Connection, opts ...sshtest.Option) (*SSH, *sshtest.Server) {
 	t.Helper()
-	sshAudit.reset()
+	store, stop := telemetry.StartTest(t.TempDir())
+	SetActivityStore(store)
+	t.Cleanup(func() {
+		SetActivityStore(nil)
+		stop()
+	})
 	signer, keyPEM := sshtest.GenerateKey(t, "pw")
 	opts = append([]sshtest.Option{sshtest.WithAuthorizedKeys(signer.PublicKey()), sshtest.WithUser("deploy")}, opts...)
 	srv := sshtest.New(t, opts...)
@@ -135,24 +147,34 @@ func newTestSSH(t *testing.T, conn config.Connection, opts ...sshtest.Option) (*
 		t.Fatalf("NewSSH: %v", err)
 	}
 	t.Cleanup(func() { s.Close() })
+	for _, td := range s.Tools() {
+		td.Declare(sshTestToolName(td.Tool.Name), conn.Name, conn.Type)
+	}
 	return s, srv
 }
 
+// sshTestToolName is the name a tool of the test connection is registered
+// under.
+func sshTestToolName(tool string) string {
+	return config.SanitizeToolName("box_" + tool)
+}
+
+// call runs a tool the way the server does: through the middleware that
+// records the call, so the ssh operations have a call to belong to.
 func call(t *testing.T, s *SSH, tool string, args map[string]any) *mcp.CallToolResult {
 	t.Helper()
-	req := mcp.CallToolRequest{Params: mcp.CallToolParams{Arguments: args}}
-	var res *mcp.CallToolResult
-	var err error
+	var handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error)
 	switch tool {
 	case "exec":
-		res, err = s.handleExec(context.Background(), req)
+		handler = s.handleExec
 	case "download":
-		res, err = s.handleDownload(context.Background(), req)
+		handler = s.handleDownload
 	case "upload":
-		res, err = s.handleUpload(context.Background(), req)
+		handler = s.handleUpload
 	default:
 		t.Fatalf("unknown tool %s", tool)
 	}
+	res, err := telemetry.CallTool(context.Background(), sshTestToolName(tool), handler, args)
 	if err != nil {
 		t.Fatalf("%s returned a protocol error: %v", tool, err)
 	}
@@ -281,16 +303,151 @@ func TestSSH_ReadOnly(t *testing.T) {
 		t.Errorf("uname refused on read-only: %s", text(res))
 	}
 
-	// Refusals are in the audit trail.
-	entries := sshAudit.recent("box", 10)
-	var refused int
+	// Refusals are in the audit trail, newest first, each with the command
+	// that was not run and the wording of the policy.
+	var refused []SSHAuditEntry
+	entries, err := sshAuditEntries("box", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, e := range entries {
 		if e.Refused != "" {
-			refused++
+			refused = append(refused, e)
 		}
 	}
-	if refused != 2 {
-		t.Errorf("audit has %d refusals, want 2", refused)
+	if len(refused) != 2 {
+		t.Fatalf("audit has %d refusals, want 2: %+v", len(refused), refused)
+	}
+	for i, wording := range []string{"shell=true is not available on a read-only connection", "not in the built-in read-only list"} {
+		e := refused[i]
+		if e.Command != "echo x" || !strings.Contains(e.Refused, wording) {
+			t.Errorf("refusal %d: command %q, refused %q, want echo x and %q", i, e.Command, e.Refused, wording)
+		}
+		if e.Tool != "exec" || e.Target != s.client.Target() || e.ExitCode != nil || e.DurationMS != 0 {
+			t.Errorf("refusal %d: %+v", i, e)
+		}
+	}
+
+	// And the calls themselves are recorded as refused by the policy, not
+	// as failed.
+	calls, err := activityStore.Query(activity.Filter{Outcome: activity.OutcomeRefused}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("%d calls recorded as refused, want 2", len(calls))
+	}
+	for _, c := range calls {
+		if c.Refusal != telemetry.RefusedPolicy || c.Connection != "box" || c.Access != activity.AccessWrite {
+			t.Errorf("refused call: refusal %q, connection %q, access %q", c.Refusal, c.Connection, c.Access)
+		}
+	}
+}
+
+// TestSSH_ToolsDeclareAccess: every tool says whether it reads or writes, on
+// both shapes of the connection.
+func TestSSH_ToolsDeclareAccess(t *testing.T) {
+	want := map[string]string{"exec": AccessWrite, "download": AccessRead, "upload": AccessWrite}
+	for _, readOnly := range []bool{false, true} {
+		s, _ := newTestSSH(t, config.Connection{ReadOnly: readOnly})
+		for _, td := range s.Tools() {
+			if td.Access != want[td.Tool.Name] {
+				t.Errorf("read_only=%v: %s declares access %q, want %q", readOnly, td.Tool.Name, td.Access, want[td.Tool.Name])
+			}
+		}
+	}
+}
+
+// TestSSH_ActivityRecord: what the journal holds of a call beyond the ssh
+// operation — the file a command or a download left on this machine, the
+// note that output was cut, a path mux does not read from, a dry run.
+func TestSSH_ActivityRecord(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	if err := os.MkdirAll(config.StateDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s, srv := newTestSSH(t, config.Connection{})
+	dir := t.TempDir()
+
+	// last returns the record of the call just made.
+	last := func() activity.Record {
+		t.Helper()
+		calls, err := activityStore.Query(activity.Filter{}, 1)
+		if err != nil || len(calls) != 1 {
+			t.Fatalf("query: %v, %d records", err, len(calls))
+		}
+		return calls[0]
+	}
+	fileWritten := func(r activity.Record) (string, int64) {
+		for _, op := range r.Operations {
+			if op.Kind == activity.KindFile {
+				return op.Target, op.Bytes
+			}
+		}
+		return "", 0
+	}
+
+	// stdout to a path: the file is an operation of the call.
+	out := filepath.Join(dir, "out.txt")
+	if res := call(t, s, "exec", map[string]any{"args": []any{"echo", "kept"}, "output_file": out}); res.IsError {
+		t.Fatal(text(res))
+	}
+	if path, n := fileWritten(last()); path != out || n != 5 {
+		t.Errorf("exec with output_file recorded file %q, %d bytes; want %s, 5", path, n, out)
+	}
+
+	// Inline output beyond the limit: the record says the result was cut.
+	call(t, s, "exec", map[string]any{"args": []any{"sh", "-c", "head -c 70000 /dev/zero | tr '\\0' x"}})
+	if r := last(); r.Result == nil || !r.Result.Truncated {
+		t.Errorf("truncated stdout not recorded: %+v", r.Result)
+	}
+	call(t, s, "exec", map[string]any{"args": []any{"echo", "short"}})
+	if r := last(); r.Result == nil || r.Result.Truncated {
+		t.Errorf("short output recorded as cut: %+v", r.Result)
+	}
+
+	// A download to a path writes a file on this machine: the call is a
+	// write, though the tool reads the host.
+	down := filepath.Join(dir, "down.txt")
+	if res := call(t, s, "download", map[string]any{"remote_path": out, "output_file": down}); res.IsError {
+		t.Fatal(text(res))
+	}
+	r := last()
+	if path, n := fileWritten(r); path != down || n != 5 || r.Access != activity.AccessWrite {
+		t.Errorf("download recorded file %q, %d bytes, access %q", path, n, r.Access)
+	}
+
+	// mux's own state directory is neither read from nor written to.
+	inState := filepath.Join(config.StateDir(), "kept-by-mux.txt")
+	if err := os.WriteFile(inState, []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"upload", map[string]any{"file_path": inState, "remote_path": filepath.Join(dir, "copy.txt")}},
+		{"exec", map[string]any{"args": []any{"echo", "x"}, "output_file": filepath.Join(config.StateDir(), "new.txt")}},
+		{"download", map[string]any{"remote_path": out, "output_file": filepath.Join(config.StateDir(), "new.txt")}},
+	} {
+		res := call(t, s, c.tool, c.args)
+		if !res.IsError || !strings.Contains(text(res), "own directories") {
+			t.Errorf("%s with a path in the state directory: %s", c.tool, text(res))
+		}
+		if r := last(); r.Outcome != activity.OutcomeRefused || r.Refusal != telemetry.RefusedPath {
+			t.Errorf("%s with a path in the state directory recorded as %q/%q", c.tool, r.Outcome, r.Refusal)
+		}
+	}
+
+	// A dry run sends nothing to the host: it is a read, and no ssh
+	// operation.
+	before := len(srv.Commands())
+	call(t, s, "exec", map[string]any{"args": []any{"systemctl", "restart", "nginx"}, "dry_run": true})
+	if r := last(); r.Access != activity.AccessRead || len(r.Operations) != 0 {
+		t.Errorf("dry run recorded with access %q and %d operations", r.Access, len(r.Operations))
+	}
+	if len(srv.Commands()) != before {
+		t.Error("dry run reached the host")
 	}
 }
 
@@ -413,27 +570,74 @@ func TestSSH_UploadDownload(t *testing.T) {
 	}
 }
 
+// TestSSH_AuditEndpoint: GET /audit/ssh answers from the journal in the shape
+// it has always had — here for one command that ran and one the policy
+// refused.
 func TestSSH_AuditEndpoint(t *testing.T) {
-	s, _ := newTestSSH(t, config.Connection{})
+	s, srv := newTestSSH(t, config.Connection{DenyCommands: []string{"uptime"}})
 	call(t, s, "exec", map[string]any{"args": []any{"echo", "audited"}})
+	if res := call(t, s, "exec", map[string]any{"args": []any{"uptime"}}); !res.IsError {
+		t.Fatalf("a denied command ran: %s", text(res))
+	}
+	if cmds := srv.Commands(); len(cmds) != 1 {
+		t.Fatalf("server saw %q", cmds)
+	}
 
 	rec := httptest.NewRecorder()
 	SSHAuditHandler()(rec, httptest.NewRequest("GET", "/audit/ssh?connection=box&limit=5", nil))
 	if rec.Code != 200 {
 		t.Fatalf("status %d", rec.Code)
 	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("Content-Type %q", ct)
+	}
 	var body struct {
-		Count   int             `json:"count"`
-		Entries []SSHAuditEntry `json:"entries"`
+		Capacity int              `json:"capacity"`
+		Count    int              `json:"count"`
+		Entries  []map[string]any `json:"entries"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if body.Count == 0 || body.Entries[0].Command != "echo audited" || body.Entries[0].ExitCode == nil || *body.Entries[0].ExitCode != 0 {
-		t.Errorf("audit entry: %+v", body.Entries)
+	if body.Capacity != sshAuditMax || body.Count != 2 || len(body.Entries) != 2 {
+		t.Fatalf("capacity %d, count %d, %d entries: %s", body.Capacity, body.Count, len(body.Entries), rec.Body)
 	}
-	if body.Entries[0].Tool != "exec" || body.Entries[0].Bytes != 8 {
-		t.Errorf("audit entry: %+v", body.Entries[0])
+
+	// Newest first: the refusal, then the command that ran.
+	refused, ran := body.Entries[0], body.Entries[1]
+	for i, e := range body.Entries {
+		for _, key := range []string{"time", "connection", "target", "tool", "command", "durationMs", "bytes"} {
+			if _, ok := e[key]; !ok {
+				t.Errorf("entry %d lacks %q: %v", i, key, e)
+			}
+		}
+		when, _ := e["time"].(string)
+		if _, err := time.Parse(time.RFC3339Nano, when); err != nil {
+			t.Errorf("entry %d: time %v: %v", i, e["time"], err)
+		}
+		if e["connection"] != "box" || e["target"] != s.client.Target() || e["tool"] != "exec" {
+			t.Errorf("entry %d: %v", i, e)
+		}
+	}
+	if ran["command"] != "echo audited" || ran["exitCode"] != float64(0) || ran["bytes"] != float64(8) {
+		t.Errorf("executed entry: %v", ran)
+	}
+	if _, ok := ran["refused"]; ok {
+		t.Errorf("executed entry carries a refusal: %v", ran)
+	}
+	if reason, _ := refused["refused"].(string); refused["command"] != "uptime" || !strings.Contains(reason, `matches deny_commands entry "uptime"`) {
+		t.Errorf("refused entry: %v", refused)
+	}
+	if _, ok := refused["exitCode"]; ok || refused["bytes"] != float64(0) || refused["durationMs"] != float64(0) {
+		t.Errorf("refused entry has an exit code, bytes or a duration: %v", refused)
+	}
+
+	// Another connection's name selects nothing.
+	rec = httptest.NewRecorder()
+	SSHAuditHandler()(rec, httptest.NewRequest("GET", "/audit/ssh?connection=other", nil))
+	body.Entries = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body.Count != 0 || body.Entries == nil {
+		t.Errorf("other connection: count %d, entries %v, %v", body.Count, body.Entries, err)
 	}
 }
 
@@ -610,5 +814,61 @@ func TestCapturedStream_WriteContract(t *testing.T) {
 	}
 	if c.total != 20 || c.buf.String() != "0123456789" || !c.truncated() {
 		t.Errorf("total=%d buf=%q truncated=%v", c.total, c.buf.String(), c.truncated())
+	}
+}
+
+// "names" keeps what was said out of the log line of an ssh command as it
+// keeps it out of the journal: the line says that a command ran, where and
+// how it ended.
+func TestTheSSHLogLineSaysNothingInNamesMode(t *testing.T) {
+	_, stop := telemetry.StartTest(t.TempDir())
+	defer stop()
+	if err := telemetry.SetArgumentsMode(telemetry.ArgumentsNames); err != nil {
+		t.Fatal(err)
+	}
+	defer telemetry.SetArgumentsMode(telemetry.ArgumentsSummary)
+	entries, restore := logging.Capture()
+	defer restore()
+
+	recordSSH(context.Background(), SSHAuditEntry{Connection: "box", Target: "u@h:22", Tool: "exec", Command: "cat /srv/CANARY", Error: "no such file CANARY", DurationMS: 5})
+	recordSSH(context.Background(), SSHAuditEntry{Connection: "box", Target: "u@h:22", Tool: "exec", Command: "rm CANARY", Refused: "CANARY is on the deny list"})
+	got := entries()
+	if len(got) != 2 {
+		t.Fatalf("%d log records", len(got))
+	}
+	for _, e := range got {
+		if text := e.Text(logging.TextOptions{}); strings.Contains(text, "CANARY") || !strings.Contains(text, "connection=box") {
+			t.Errorf("log line = %s", text)
+		}
+	}
+}
+
+// A journal that cannot be read is not an empty audit: the endpoint says
+// that it could not answer.
+func TestTheSSHAuditSaysWhenItCannotReadTheJournal(t *testing.T) {
+	dir := t.TempDir()
+	store, stop := telemetry.StartTest(dir)
+	defer stop()
+	SetActivityStore(store)
+	defer SetActivityStore(nil)
+
+	get := func() (int, string) {
+		rec := httptest.NewRecorder()
+		SSHAuditHandler()(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/audit/ssh", nil))
+		return rec.Code, rec.Body.String()
+	}
+	if code, body := get(); code != http.StatusOK || !strings.Contains(body, `"count": 0`) {
+		t.Fatalf("readable journal: %d %s", code, body)
+	}
+	// In place of the journal, something that is no file.
+	path := filepath.Join(dir, "activity.jsonl")
+	if err := os.Remove(path); err != nil {
+		t.Skipf("an open file cannot be removed here: %v", err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := get(); code != http.StatusInternalServerError || !strings.Contains(body, "cannot be read") {
+		t.Errorf("unreadable journal: %d %s", code, body)
 	}
 }

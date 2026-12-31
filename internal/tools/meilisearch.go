@@ -14,6 +14,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 const meilisearchMaxBody = 1024 * 1024 // 1 MB (read returns full documents)
@@ -56,7 +57,7 @@ func NewMeilisearch(conn config.Connection, dialer Dialer) (*Meilisearch, error)
 
 	return &Meilisearch{
 		client: &http.Client{
-			Transport: transport,
+			Transport: telemetry.Transport(transport),
 			Timeout:   30 * time.Second,
 		},
 		baseURL:      baseURL,
@@ -87,6 +88,7 @@ func (m *Meilisearch) Tools() []ToolDef {
 				),
 			),
 			Handler: m.handleSearch,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("read",
@@ -96,6 +98,7 @@ func (m *Meilisearch) Tools() []ToolDef {
 				),
 			),
 			Handler: m.handleRead,
+			Access:  AccessRead,
 		},
 	}
 }

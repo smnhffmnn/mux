@@ -7,8 +7,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
-	"log"
 	"net/http"
 	"os"
 	"os/signal"
@@ -29,6 +27,8 @@ import (
 	"github.com/smnhffmnn/mux/internal/logging"
 	"github.com/smnhffmnn/mux/internal/oauth"
 	"github.com/smnhffmnn/mux/internal/provisioning"
+	"github.com/smnhffmnn/mux/internal/redact"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 	"github.com/smnhffmnn/mux/internal/tools"
 	"github.com/smnhffmnn/mux/internal/vault"
 	"github.com/smnhffmnn/mux/internal/wireguard"
@@ -92,8 +92,8 @@ func dialUpstream(endpoint string) (*bridge.Upstream, error) {
 		return upstream, err
 	}
 
-	log.Printf("[mux] %s did not answer within %s — retrying before falling back",
-		endpoint, stdioBridgeDialTimeout)
+	logger.Warn("running instance did not answer in time, retrying before falling back",
+		"endpoint", endpoint, "timeout", stdioBridgeDialTimeout)
 
 	ctx, cancel = context.WithTimeout(context.Background(), stdioBridgeRetryDialTimeout)
 	defer cancel()
@@ -101,9 +101,26 @@ func dialUpstream(endpoint string) (*bridge.Upstream, error) {
 }
 
 func main() {
-	// Subcommand: git credential helper (must be checked before flag.Parse)
-	if len(os.Args) > 1 && os.Args[1] == "git-credential" {
-		runGitCredential(os.Args[2:])
+	// Subcommands are dispatched before anything else: before flag.Parse,
+	// and before the look at stdin that decides between serving stdio and
+	// serving HTTP. "mux logs" run from a script has a pipe for stdin, and
+	// must print logs, not start an MCP server.
+	// An empty first argument is no command: some clients are configured
+	// with "args": [""] and mean none.
+	if len(os.Args) > 1 && os.Args[1] != "" && !strings.HasPrefix(os.Args[1], "-") {
+		switch os.Args[1] {
+		case "git-credential":
+			runGitCredential(os.Args[2:])
+		case "activity":
+			os.Exit(runActivityCommand(os.Args[2:], os.Stdout, os.Stderr))
+		case "logs":
+			os.Exit(runLogsCommand(os.Args[2:], os.Stdout, os.Stderr))
+		default:
+			// A typo must not start a second instance with tunnels of its
+			// own next to the running one.
+			fmt.Fprintf(os.Stderr, "mux: unknown command %q\n\nCommands: activity, logs, git-credential. Run mux --help for the options.\n", os.Args[1])
+			os.Exit(2)
+		}
 		return
 	}
 
@@ -129,6 +146,10 @@ via the Model Context Protocol (MCP).
 Usage:
   mux                          Start desktop app (GUI + MCP server)
   echo '...' | mux             Start in stdio mode (Claude Desktop)
+  mux activity [options]       What agents did through mux: tool calls and
+                               their operations (mux activity --help)
+  mux logs [options]           What mux itself is doing: the diagnostic log
+                               (mux logs --help)
   mux git-credential <op>      Git credential helper (get/store/erase)
 
 Options:
@@ -141,7 +162,7 @@ Transport modes:
   Desktop    Interactive terminal with display — launches GUI + HTTP server
   Headless   Interactive terminal, no display — HTTP server only (servers)
   Stdio      Piped input detected — MCP stdio transport (no UI; stdout carries
-             the protocol, diagnostics go to stderr)
+             the protocol, errors go to stderr, everything else to the log)
 
 Stdio and a running instance:
   When another mux already serves MCP on the configured port, a stdio
@@ -154,6 +175,13 @@ More info: https://github.com/smnhffmnn/mux
 	}
 
 	flag.Parse()
+
+	// A word after the options is a command in the wrong place, or a typo.
+	// Either way it must not start an instance.
+	if rest := flag.Args(); len(rest) > 0 && rest[0] != "" {
+		fmt.Fprintf(os.Stderr, "mux: unexpected argument %q — a command comes first (mux %s …), options have a leading dash. Run mux --help.\n", rest[0], rest[0])
+		os.Exit(2)
+	}
 
 	if flagVersion {
 		fmt.Printf("mux %s\n", version)
@@ -176,27 +204,28 @@ More info: https://github.com/smnhffmnn/mux
 	fi, err := os.Stdin.Stat()
 	useStdio := err == nil && fi != nil && (fi.Mode()&os.ModeCharDevice) == 0
 
-	// In stdio mode, suppress log output until the log file is open — stdout
-	// belongs to the MCP protocol, and stderr stays as quiet as it always was.
+	// In stdio mode stdout belongs to the MCP protocol, and stderr carries
+	// errors only: the reason for a failed start has to reach the client
+	// that launched mux, and nothing else should.
 	if useStdio {
-		log.SetOutput(io.Discard)
+		logging.Quiet()
 	}
 
 	// One-time migration of pre-XDG installations (~/.mux → ~/.config/mux).
 	// No-op on fresh installs and on Windows; logs and continues on failure.
 	config.MigrateLegacyDir()
 
-	// Route the standard logger to <log-dir>/mux.log. Every mode gets
-	// the file; desktop/headless keep stderr alongside it. Without a file the
-	// previous behaviour remains: stderr when visible, silence in stdio.
-	logPath, logErr := logging.Setup(config.LogDir(), useStdio)
-	if logErr != nil {
-		// Also to stderr: in stdio mode the standard logger is still discarded
-		// at this point, and this is the one line explaining why no log exists.
-		log.Printf("[mux] file logging unavailable: %v", logErr)
-		fmt.Fprintf(os.Stderr, "[mux] file logging unavailable: %v\n", logErr)
+	// Open <log-dir>/mux.log. Every mode gets the file; desktop and headless
+	// log to stderr alongside it. The level may be raised through the
+	// environment before the configuration is read — which is what makes a
+	// start that fails early debuggable.
+	if level, err := logging.ParseLevel(os.Getenv(config.LogLevelEnv)); err == nil {
+		logging.SetLevel(level)
 	}
-	bridge.UseStandardLogger()
+	logPath, logErr := logging.Setup(logging.Options{Dir: config.LogDir(), Stdio: useStdio, Format: os.Getenv(config.LogFormatEnv)})
+	if logErr != nil {
+		logger.Error("file logging unavailable", logging.Err(logErr))
+	}
 
 	mode := "desktop/headless"
 	if useStdio {
@@ -206,26 +235,30 @@ More info: https://github.com/smnhffmnn/mux
 	if cfgPath == "" {
 		cfgPath = filepath.Join(config.Dir(), config.ConfigFileName)
 	}
-	log.Printf("[mux] mux %s starting (mode %s, config %s, log %s)", version, mode, cfgPath, logPath)
+	logger.Info("starting", "version", version, "mode", mode, "config", cfgPath, "log", logPath)
 
 	// Load configuration
 	cfg, err := config.Load(flagConfig)
 	if err != nil {
-		log.Fatalf("Failed to load config: %v", err)
+		logger.Error("configuration not loaded", "path", cfgPath, logging.Err(err))
+		logging.Release()
+		os.Exit(1)
 	}
-	log.Printf("[mux] config loaded: %d tunnels, %d connections, %d provisioning endpoints",
-		len(cfg.AllTunnels()), len(cfg.AllConnections()), len(cfg.Provisioning))
+	applyLogConfig(cfg)
 
 	if flagPort > 0 {
 		cfg.Server.Port = flagPort
 	}
+	// Whether or not this process listens there: an instance of the same
+	// installation does, and tools call neither.
+	telemetry.SetOwnPort(cfg.Server.Port)
 
 	// Warn about an unrecognized stdio_proxy value: it silently resolves to the
 	// default, which is the opposite of what someone typing "nevr" or "of"
 	// wanted.
 	if raw := strings.TrimSpace(cfg.Server.StdioProxy); raw != "" {
 		if effective := cfg.Server.EffectiveStdioProxy(); !strings.EqualFold(raw, effective) {
-			log.Printf("[mux] unknown stdio_proxy %q — using %q", raw, effective)
+			logger.Warn("unknown stdio_proxy value, using the default", "value", raw, "using", effective)
 		}
 	}
 
@@ -242,30 +275,27 @@ More info: https://github.com/smnhffmnn/mux
 		switch {
 		case dialErr == nil:
 			info := upstream.ServerInfo()
-			log.Printf("[mux] bridging stdio to %s (%s %s)", endpoint, info.Name, info.Version)
+			logger.Info("bridging stdio to the running instance", "endpoint", endpoint, "version", info.Version)
 			if err := upstream.Serve(context.Background(), mcpServerName, version); err != nil {
 				upstream.Close()
-				// Fatal exits also go to stderr so the invoking MCP client
-				// surfaces them — the log file alone doesn't help someone
-				// staring at a dead client.
-				log.Printf("[mux] stdio bridge error: %v", err)
-				fmt.Fprintf(os.Stderr, "stdio bridge error: %v\n", err)
+				// An error record reaches stderr in stdio mode too, so the
+				// invoking MCP client surfaces it — the log file alone does
+				// not help someone staring at a dead client.
+				logger.Error("stdio bridge failed", logging.Err(err))
 				os.Exit(1)
 			}
 			upstream.Close()
 			return
 		case cfg.Server.EffectiveStdioProxy() == config.StdioProxyAlways:
-			log.Printf("[mux] stdio_proxy is %q but no usable instance is serving at %s: %v",
-				config.StdioProxyAlways, endpoint, dialErr)
-			fmt.Fprintf(os.Stderr, "stdio_proxy is %q but no usable instance is serving at %s: %v\n",
-				config.StdioProxyAlways, endpoint, dialErr)
+			logger.Error("stdio_proxy is \"always\" but no usable instance is serving",
+				"endpoint", endpoint, logging.Err(dialErr))
 			os.Exit(1)
 		default:
 			// Standalone means building our own tunnels, which is exactly the
 			// collision the bridge exists to avoid — so say so plainly rather
 			// than reporting it as routine.
-			log.Printf("[mux] no usable instance at %s (%v) — starting standalone with its own tunnels",
-				endpoint, dialErr)
+			logger.Warn("no usable instance is serving, starting standalone with tunnels of its own",
+				"endpoint", endpoint, logging.Err(dialErr))
 		}
 	}
 
@@ -280,16 +310,18 @@ More info: https://github.com/smnhffmnn/mux
 		if label == "" {
 			label = "default"
 		}
-		log.Printf("[mux] Fetching config from provisioning endpoint %q: %s", label, p.Endpoint)
+		provisioningLog.Info("fetching configuration", "provisioning", label, "endpoint", redact.RawURL(p.Endpoint))
 		provCtx, provCancel := context.WithTimeout(context.Background(), 20*time.Second)
 		provResp, provErr := provisioning.Fetch(provCtx, p.Endpoint, p.Token, config.InstanceIdentity())
 		provCancel()
 		if provErr != nil {
-			log.Printf("[mux] Provisioning from %q failed: %v (continuing)", label, provErr)
+			// Without it the provisioned connections are missing until a
+			// sync or a restart: someone has to look.
+			provisioningLog.Error("provisioning failed, continuing without its connections", "provisioning", label, logging.Err(provErr))
 			continue
 		}
 		cfg.SetProvisioned(p.Name, provResp.Tunnels, provResp.Connections)
-		log.Printf("[mux] Provisioned from %q: %d tunnels, %d connections", label, len(provResp.Tunnels), len(provResp.Connections))
+		provisioningLog.Info("provisioned", "provisioning", label, "tunnels", len(provResp.Tunnels), "connections", len(provResp.Connections))
 	}
 
 	// --- Vault (encrypted secret store) ---
@@ -302,7 +334,7 @@ More info: https://github.com/smnhffmnn/mux
 		if cfg.Vault.InactivityTimeout != "" {
 			d, err := time.ParseDuration(cfg.Vault.InactivityTimeout)
 			if err != nil {
-				log.Printf("[vault] Invalid inactivity_timeout %q: %v (using default)", cfg.Vault.InactivityTimeout, err)
+				vaultLog.Warn("invalid inactivity_timeout, using the default", "value", cfg.Vault.InactivityTimeout, logging.Err(err))
 			} else {
 				vaultOpts = append(vaultOpts, vault.WithInactivityTimeout(d))
 			}
@@ -310,17 +342,17 @@ More info: https://github.com/smnhffmnn/mux
 		vlt = vault.New(vaultOpts...)
 
 		if err := vlt.Load(); err != nil {
-			log.Printf("[vault] Failed to load vault: %v (continuing without vault)", err)
+			vaultLog.Error("vault not loaded, continuing without it", logging.Err(err))
 			vlt = nil
 		} else {
 			config.SetActiveVault(vlt)
 			if cfg.Vault.Exclusive {
 				config.SetVaultExclusive(true)
-				log.Println("[vault] Exclusive mode: secrets only in vault, not in legacy stores")
+				vaultLog.Info("exclusive mode, secrets are kept in the vault only")
 			} else {
-				log.Println("[vault] Warning: exclusive mode is off — secrets are also written to plaintext secrets.toml")
+				vaultLog.Warn("exclusive mode is off, secrets are also written to the plaintext secrets file")
 			}
-			log.Printf("[vault] State: %s (%d secrets stored)", vlt.State(), vlt.Status().SecretCount)
+			vaultLog.Info("vault loaded", "state", vlt.State(), "secrets", vlt.Status().SecretCount)
 
 			// WebAuthn server (only if RP ID is configured)
 			if cfg.Vault.WebAuthnRPID != "" {
@@ -330,10 +362,10 @@ More info: https://github.com/smnhffmnn/mux
 					RPDisplayName: "Mux Vault",
 				}, vlt)
 				if err != nil {
-					log.Printf("[vault] WebAuthn init failed: %v", err)
+					vaultLog.Error("webauthn not available", logging.Err(err))
 				} else {
 					waServer = wa
-					log.Printf("[vault] WebAuthn enabled (RP: %s)", cfg.Vault.WebAuthnRPID)
+					vaultLog.Info("webauthn enabled", "rp_id", cfg.Vault.WebAuthnRPID)
 				}
 			}
 
@@ -343,12 +375,12 @@ More info: https://github.com/smnhffmnn/mux
 			tgChatID, _ := config.GetSecret("vault-telegram-chat-id")
 			if tgToken != "" && tgChatID != "" {
 				notifiers = append(notifiers, vault.NewTelegramNotifier(tgToken, tgChatID))
-				log.Println("[vault] Telegram notifier configured")
+				vaultLog.Info("approval notifier configured", "channel", "telegram")
 			}
 			discordWebhook, _ := config.GetSecret("vault-discord-webhook")
 			if discordWebhook != "" {
 				notifiers = append(notifiers, vault.NewDiscordWebhookNotifier(discordWebhook))
-				log.Println("[vault] Discord webhook notifier configured")
+				vaultLog.Info("approval notifier configured", "channel", "discord")
 			}
 			var notifier vault.Notifier
 			if len(notifiers) > 0 {
@@ -366,7 +398,7 @@ More info: https://github.com/smnhffmnn/mux
 				}
 			}
 			approvalQueue = vault.NewApprovalQueue(notifier, baseURL)
-			log.Println("[vault] Approval queue initialized")
+			vaultLog.Debug("approval queue initialized")
 		}
 	}
 
@@ -385,7 +417,7 @@ More info: https://github.com/smnhffmnn/mux
 	}
 	if len(wgTunnels) > 0 {
 		for name, err := range wgMgr.Start(wgTunnels) {
-			log.Printf("[mux] Tunnel %q failed: %v — connections using it will be skipped", name, err)
+			logTunnelFailed(name, err)
 		}
 	}
 
@@ -395,7 +427,7 @@ More info: https://github.com/smnhffmnn/mux
 
 	// Start SSH tunnels
 	for name, err := range tm.StartSSH(allTunnels) {
-		log.Printf("[mux] Tunnel %q failed: %v — connections using it will be skipped", name, err)
+		logTunnelFailed(name, err)
 	}
 
 	// The blob store moves files between the agent and mux (internal/blob).
@@ -427,10 +459,20 @@ More info: https://github.com/smnhffmnn/mux
 		}
 	}
 
-	// Create MCP server
+	// Activity journal and telemetry. From here on every tool call is
+	// recorded; whatever ends the process calls obs.Shutdown first.
+	obs := startObservability(cfg, useStdio)
+	tools.SetActivityStore(obs.store)
+
+	// Create MCP server. The telemetry middleware is the only one: it
+	// records every call and recovers a panicking handler itself, with the
+	// stack in the log.
+	hooks := &server.Hooks{}
+	hooks.AddOnError(telemetry.UnknownToolHook())
 	s := server.NewMCPServer(mcpServerName, version,
 		server.WithToolCapabilities(true),
-		server.WithRecovery(),
+		server.WithToolHandlerMiddleware(telemetry.ToolMiddleware()),
+		server.WithHooks(hooks),
 		server.WithInstructions(instruction),
 	)
 
@@ -455,25 +497,23 @@ More info: https://github.com/smnhffmnn/mux
 	}
 
 	// Always register the datetime tool
-	s.AddTool(tools.DateTimeTool.Tool, tools.DateTimeTool.Handler)
-	log.Println("[mux] Registered: get_datetime")
+	tools.RegisterBuiltin(s, tools.DateTimeTool)
 
 	// Register vault MCP tools (all modes)
 	if vlt != nil {
-		vaultTools := tools.NewVaultTools(vlt, cfg)
-		for _, t := range vaultTools.Tools() {
-			s.AddTool(t.Tool, t.Handler)
-			log.Printf("[mux] Registered: %s", t.Tool.Name)
-		}
+		tools.RegisterBuiltin(s, tools.NewVaultTools(vlt, cfg).Tools()...)
 	}
 
 	// --- Stdio mode (Claude Desktop, piped stdin) ---
 	if useStdio {
-		log.Println("[mux] Starting in stdio mode")
+		logger.Info("serving stdio")
 		registerConfigTools(s, cfg, tm, book)
-		if err := server.ServeStdio(s); err != nil {
-			log.Printf("[mux] stdio server error: %v", err)
-			fmt.Fprintf(os.Stderr, "stdio server error: %v\n", err)
+		err := serveStdio(s,
+			func() int { return len(obs.store.Running()) },
+			func() { obs.Shutdown(stdioShutdownTimeout) })
+		obs.Shutdown(stdioShutdownTimeout)
+		if err != nil {
+			logger.Error("stdio server failed", logging.Err(err))
 			os.Exit(1)
 		}
 		return
@@ -485,10 +525,10 @@ More info: https://github.com/smnhffmnn/mux
 	switch strings.ToLower(cfg.Server.Mode) {
 	case "headless":
 		hasDisplay = false
-		log.Println("[mux] Mode forced to headless via config")
+		logger.Info("mode forced by configuration", "mode", "headless")
 	case "desktop":
 		hasDisplay = true
-		log.Println("[mux] Mode forced to desktop via config")
+		logger.Info("mode forced by configuration", "mode", "desktop")
 	default:
 		hasDisplay = runtime.GOOS == "darwin" || runtime.GOOS == "windows" ||
 			os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != ""
@@ -496,7 +536,7 @@ More info: https://github.com/smnhffmnn/mux
 
 	// --- Headless HTTP mode (no display server available) ---
 	if !hasDisplay {
-		log.Println("[mux] Starting in headless HTTP mode")
+		logger.Info("serving headless")
 
 		reloader := registerConfigTools(s, cfg, tm, book)
 		hc := health.NewChecker(cfg, mcpToolRegistry{s}, tm, version, processStart)
@@ -507,35 +547,36 @@ More info: https://github.com/smnhffmnn/mux
 			vh = vault.NewVaultHandlers(vlt, waServer, approvalQueue)
 			// TLS: vault only (SSH endpoints and OAuth are localhost-only).
 			tlsRoutes = func(mux *http.ServeMux) { vh.Mount(mux) }
-			log.Println("[mux] Vault HTTP endpoints registered on /vault/*")
+			vaultLog.Debug("vault endpoints mounted", "path", "/vault/*")
 
 			// Credential socket for git credential helper (Unix domain socket, localhost-only)
 			credSock := vault.NewCredentialSocket(vlt, gitHostsFromConfig(cfg))
 			go func() {
 				if err := credSock.Listen(); err != nil {
-					log.Printf("[vault] Credential socket error: %v", err)
+					vaultLog.Error("credential socket failed", logging.Err(err))
 				}
 			}()
 			defer credSock.Close()
 		}
-		servers := startHTTPServer(s, cfg, hc, headlessLocalRoutes(cfg, reloader, vh), tlsRoutes)
+		servers := startHTTPServer(s, cfg, hc, headlessLocalRoutes(cfg, reloader, vh, obs), tlsRoutes)
 
 		// Block until SIGINT/SIGTERM
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 		<-sigCh
-		log.Println("[mux] Shutting down...")
+		logger.Info("shutting down")
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutdownCancel()
 		if err := servers.Shutdown(shutdownCtx); err != nil {
-			log.Printf("[mux] shutdown error: %v", err)
+			logger.Warn("shutdown did not finish in time", logging.Err(err))
 		}
+		obs.Shutdown(serverShutdownTimeout)
 		cancel()
 		return
 	}
 
 	// --- Desktop mode (Wails v3 + MCP HTTP) ---
-	runDesktop(s, cfg, tm, book, ctx, cancel, vlt, waServer, approvalQueue)
+	runDesktop(s, cfg, tm, book, ctx, cancel, vlt, waServer, approvalQueue, obs)
 }
 
 // openBlobStore opens the temporary file store under the state directory
@@ -545,29 +586,29 @@ func openBlobStore(cfg *config.Config) *blob.Store {
 	opts := blob.Options{BaseURL: fmt.Sprintf("http://127.0.0.1:%d", cfg.Server.Port)}
 	var err error
 	if opts.TTL, err = cfg.Blobs.EffectiveTTL(); err != nil {
-		log.Printf("[blob] %v — using the default %s", err, blob.DefaultTTL)
+		blobLog.Warn("invalid ttl, using the default", logging.Err(err), "default", blob.DefaultTTL)
 	}
 	if opts.MaxTotal, err = cfg.Blobs.EffectiveMaxTotal(); err != nil {
-		log.Printf("[blob] %v — using the default %s", err, blob.FormatSize(blob.DefaultMaxTotal))
+		blobLog.Warn("invalid max_total, using the default", logging.Err(err), "default", blob.FormatSize(blob.DefaultMaxTotal))
 	}
 	if opts.MaxBlob, err = cfg.Blobs.EffectiveMaxBlob(); err != nil {
-		log.Printf("[blob] %v — using the default %s", err, blob.FormatSize(blob.DefaultMaxBlob))
+		blobLog.Warn("invalid max_blob, using the default", logging.Err(err), "default", blob.FormatSize(blob.DefaultMaxBlob))
 	}
 	dir := filepath.Join(config.StateDir(), "blobs")
 	store, err := blob.Open(dir, opts)
 	if err != nil {
-		log.Printf("[blob] store unavailable: %v — file tools need local paths", err)
+		blobLog.Error("blob store unavailable, file tools need local paths", logging.Err(err))
 		return nil
 	}
-	log.Printf("[blob] store at %s (ttl %s, cap %s total, %s per blob) — POST/GET /blob on the loopback listener",
-		store.Dir(), blob.FormatDuration(store.TTL()), blob.FormatSize(store.MaxTotal()), blob.FormatSize(store.MaxBlob()))
+	blobLog.Info("blob store opened", "path", store.Dir(), "ttl", blob.FormatDuration(store.TTL()),
+		"max_total", blob.FormatSize(store.MaxTotal()), "max_blob", blob.FormatSize(store.MaxBlob()))
 	return store
 }
 
 // headlessLocalRoutes assembles the routes of the loopback HTTP server in
-// headless mode: the OAuth endpoints, the SSH audit page and, with a vault,
-// its handlers and SSH endpoints. vh is nil without a vault. r is the
-// reloader that mounts a proxy once its OAuth flow has completed.
+// headless mode: the OAuth endpoints, the activity and log endpoints and,
+// with a vault, its handlers and SSH endpoints. vh is nil without a vault.
+// r is the reloader that mounts a proxy once its OAuth flow has completed.
 //
 // The OAuth flow lives in internal/oauth and is part of every build, notray
 // builds included: without a UI, GET /oauth/start?connection=<name> is the
@@ -577,14 +618,14 @@ func openBlobStore(cfg *config.Config) *blob.Store {
 //
 // A function of its own so a test can build the route set of a notray binary
 // without starting headless mode.
-func headlessLocalRoutes(cfg *config.Config, r tools.ToolReloader, vh *vault.VaultHandlers) func(*http.ServeMux) {
+func headlessLocalRoutes(cfg *config.Config, r tools.ToolReloader, vh *vault.VaultHandlers, obs *observability) func(*http.ServeMux) {
 	oauthMgr := oauth.NewManager(cfg, cfg.Server.Port, oauthAuthorizedReload(cfg, r))
 	return func(mux *http.ServeMux) {
 		if vh != nil {
 			vh.Mount(mux)
 			vh.MountSSH(mux)
 		}
-		tools.MountSSHAudit(mux)
+		obs.Mount(mux)
 		oauthMgr.Routes(mux)
 	}
 }
@@ -609,11 +650,7 @@ func gitHostsFromConfig(cfg *config.Config) []vault.GitHost {
 // paths that mount or unmount connections at runtime share its bookkeeping.
 func registerConfigTools(s *server.MCPServer, cfg *config.Config, tm *tunnelManager, book *toolBook) *simpleReloader {
 	reloader := newSimpleReloader(s, cfg, tm, book)
-	configTools := tools.NewConfigTools(cfg, reloader)
-	for _, t := range configTools.Tools() {
-		s.AddTool(t.Tool, t.Handler)
-		log.Printf("[mux] Registered: %s", t.Tool.Name)
-	}
+	tools.RegisterBuiltin(s, tools.NewConfigTools(cfg, reloader).Tools()...)
 	return reloader
 }
 
@@ -751,7 +788,9 @@ func startHTTPServer(s *server.MCPServer, cfg *config.Config, hc *health.Checker
 	// notification stream; see endStreamsOnShutdown for why only those.
 	streamCtx, cancelStreams := context.WithCancel(context.Background())
 	mcpHandler := server.NewStreamableHTTPServer(s)
-	httpMux.Handle("/mcp", endStreamsOnShutdown(mcpHandler, streamCtx))
+	// A page in a browser is not an MCP client: one that was rebound to
+	// this address would otherwise have every tool.
+	httpMux.Handle("/mcp", blob.PageGuard(endStreamsOnShutdown(mcpHandler, streamCtx)))
 
 	if hc != nil {
 		hc.Mount(httpMux)
@@ -787,14 +826,14 @@ func startHTTPServer(s *server.MCPServer, cfg *config.Config, hc *health.Checker
 	}
 	httpSrv.RegisterOnShutdown(cancelStreams)
 	go func() {
-		log.Printf("[mux] Starting HTTP server on %s", httpAddr)
+		logger.Info("http server starting", "address", httpAddr)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Printf("[mux] HTTP server error: %v", err)
+			logger.Error("http server failed", "address", httpAddr, logging.Err(err))
 			p, _ := os.FindProcess(os.Getpid())
 			p.Signal(syscall.SIGTERM)
 		}
 	}()
-	log.Printf("[mux] MCP available at http://localhost:%d/mcp", cfg.Server.Port)
+	logger.Info("mcp endpoint ready", "url", fmt.Sprintf("http://localhost:%d/mcp", cfg.Server.Port))
 
 	servers := &httpServers{http: httpSrv}
 
@@ -825,9 +864,9 @@ func startHTTPServer(s *server.MCPServer, cfg *config.Config, hc *health.Checker
 		go func() {
 			certPath := config.ExpandHome(cfg.Server.TLSCert)
 			keyPath := config.ExpandHome(cfg.Server.TLSKey)
-			log.Printf("[mux] Starting HTTPS server on %s (TLS)", httpsAddr)
+			logger.Info("https server starting", "address", httpsAddr)
 			if err := httpsSrv.ListenAndServeTLS(certPath, keyPath); err != nil && err != http.ErrServerClosed {
-				log.Printf("[mux] HTTPS server error: %v", err)
+				logger.Error("https server failed", "address", httpsAddr, logging.Err(err))
 				p, _ := os.FindProcess(os.Getpid())
 				p.Signal(syscall.SIGTERM)
 			}

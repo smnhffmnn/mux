@@ -14,7 +14,6 @@ import (
 	"context"
 	"fmt"
 	"html"
-	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -23,8 +22,11 @@ import (
 	"github.com/mark3labs/mcp-go/client/transport"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
 	"github.com/smnhffmnn/mux/internal/proxy"
 )
+
+var logger = logging.For("oauth")
 
 // flowTTL is how long a started flow waits for the provider's callback. A
 // user who closes the provider's page never completes the flow; expired
@@ -115,7 +117,7 @@ func (m *Manager) Start(name string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("OAuth discovery failed: %w", err)
 	}
-	log.Printf("[oauth] Discovered metadata URL for %s: %s", conn.Name, metadataURL)
+	logger.Debug("metadata url discovered", "connection", conn.Name, "url", metadataURL)
 
 	redirectURI := fmt.Sprintf("http://localhost:%d/oauth/callback", m.port)
 	tokenStore := config.NewKeychainTokenStore(conn.Name)
@@ -150,9 +152,9 @@ func (m *Manager) Start(name string) (string, error) {
 			return "", fmt.Errorf("client registration failed: %w", err)
 		}
 		if err := config.SaveOAuthClient(conn.Name, oauthHandler.GetClientID(), oauthHandler.GetClientSecret()); err != nil {
-			log.Printf("[oauth] Warning: could not save OAuth client to the secret store: %v", err)
+			logger.Warn("could not save the oauth client to the secret store", "connection", conn.Name, logging.Err(err))
 		}
-		log.Printf("[oauth] Registered client for %s: %s", conn.Name, oauthHandler.GetClientID())
+		logger.Info("oauth client registered", "connection", conn.Name, "client_id", oauthHandler.GetClientID())
 	}
 
 	codeVerifier, err := transport.GenerateCodeVerifier()
@@ -182,7 +184,7 @@ func (m *Manager) Start(name string) (string, error) {
 	}
 	m.mu.Unlock()
 
-	log.Printf("[oauth] Started OAuth flow for %s", conn.Name)
+	logger.Info("oauth flow started", "connection", conn.Name)
 	return authURL, nil
 }
 
@@ -219,7 +221,7 @@ func (m *Manager) CallbackHandler() http.HandlerFunc {
 			return
 		}
 
-		log.Printf("[oauth] Successfully authorized %s", pending.service)
+		logger.Info("connection authorized", "connection", pending.service)
 
 		if m.onAuthorized != nil {
 			m.onAuthorized(pending.service)
@@ -242,7 +244,7 @@ func (m *Manager) StartHandler() http.HandlerFunc {
 		}
 		authURL, err := m.Start(name)
 		if err != nil {
-			log.Printf("[oauth] Start error for %q: %v", name, err)
+			logger.Error("oauth flow could not be started", "connection", name, logging.Err(err))
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -254,7 +256,7 @@ func (m *Manager) StartHandler() http.HandlerFunc {
 func (m *Manager) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/oauth/callback", m.CallbackHandler())
 	mux.HandleFunc("/oauth/start", m.StartHandler())
-	log.Printf("[oauth] OAuth routes mounted (/oauth/start, /oauth/callback)")
+	logger.Debug("oauth routes mounted", "paths", []string{"/oauth/start", "/oauth/callback"})
 }
 
 func writeCallbackPage(w http.ResponseWriter, status, color, message string) {

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"html"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -23,6 +22,8 @@ import (
 
 	"github.com/smnhffmnn/mux/internal/blob"
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 const (
@@ -39,6 +40,8 @@ const (
 	graphMaxBody       = 8 * 1024 * 1024 // 8 MB — needed when body (full HTML) is in $select
 	graphRefreshBuf    = 5 * time.Minute
 )
+
+var graphLog = logging.For("microsoft-graph")
 
 // MicrosoftGraph wraps the Microsoft Graph REST API as MCP tools.
 type MicrosoftGraph struct {
@@ -92,18 +95,21 @@ func NewMicrosoftGraph(conn config.Connection, dialer Dialer) (*MicrosoftGraph, 
 		scopes = GraphDefaultScopes
 	}
 
+	// One recorded transport for the three clients: they differ in their
+	// deadlines and redirect policies, not in what is recorded of a request.
+	recorded := telemetry.Transport(transport)
 	mg := &MicrosoftGraph{
 		client: &http.Client{
-			Transport: transport,
+			Transport: recorded,
 			Timeout:   30 * time.Second,
 		},
 		uploadClient: &http.Client{
-			Transport: transport,
+			Transport: recorded,
 			// The pre-authenticated upload URL is followed as given; a redirect
 			// would replay the range body to another host, so stop at it.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		downloadClient: &http.Client{Transport: transport, CheckRedirect: graphDownloadRedirect},
+		downloadClient: &http.Client{Transport: recorded, CheckRedirect: graphDownloadRedirect},
 		baseURL:        graphBaseURL,
 		name:           conn.Name,
 		clientID:       conn.ClientID,
@@ -113,7 +119,7 @@ func NewMicrosoftGraph(conn config.Connection, dialer Dialer) (*MicrosoftGraph, 
 	// Try to eagerly refresh token from keychain
 	if rt, err := config.GetSecret(conn.Name + "-oauth-refresh-token"); err == nil && rt != "" {
 		if err := mg.refreshAccessToken(context.Background(), rt); err != nil {
-			log.Printf("[mux] microsoft-graph %q: eager token refresh failed: %v", conn.Name, err)
+			graphLog.Warn("eager token refresh failed", "connection", conn.Name, logging.Err(err))
 		}
 	}
 
@@ -126,10 +132,12 @@ func (mg *MicrosoftGraph) Tools() []ToolDef {
 		{
 			Tool:    mcp.NewTool("auth_status", mcp.WithDescription("Check Microsoft Graph authentication status.")),
 			Handler: mg.handleAuthStatus,
+			Access:  AccessRead,
 		},
 		{
 			Tool:    mcp.NewTool("auth_login", mcp.WithDescription("Start Microsoft OAuth device code flow. Returns a user_code to enter at the verification URL.")),
 			Handler: mg.handleAuthLogin,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("auth_poll",
@@ -137,6 +145,7 @@ func (mg *MicrosoftGraph) Tools() []ToolDef {
 				mcp.WithString("device_code", mcp.Required(), mcp.Description("Device code from auth_login")),
 			),
 			Handler: mg.handleAuthPoll,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("list_conversations",
@@ -146,6 +155,7 @@ func (mg *MicrosoftGraph) Tools() []ToolDef {
 				mcp.WithString("folder_id", mcp.Description("Mail folder ID to list (default: Inbox). Use list_mail_folders to discover folder IDs.")),
 			),
 			Handler: mg.handleListConversations,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("search_messages",
@@ -155,6 +165,7 @@ func (mg *MicrosoftGraph) Tools() []ToolDef {
 				mcp.WithString("folder_id", mcp.Description("Optional mail folder ID to restrict search to. Default: all folders.")),
 			),
 			Handler: mg.handleSearchMessages,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("list_mail_folders",
@@ -162,6 +173,7 @@ func (mg *MicrosoftGraph) Tools() []ToolDef {
 				mcp.WithBoolean("include_children", mcp.Description("If true, also lists child folders recursively. Default: false (top-level only).")),
 			),
 			Handler: mg.handleListMailFolders,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("get_conversation",
@@ -170,6 +182,7 @@ func (mg *MicrosoftGraph) Tools() []ToolDef {
 				mcp.WithString("folder_id", mcp.Description("Optional mail folder to scope the lookup to — a folder ID from list_mail_folders or a well-known name like \"inbox\"/\"archive\". Default: search all folders.")),
 			),
 			Handler: mg.handleGetConversation,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("get_message",
@@ -177,6 +190,7 @@ func (mg *MicrosoftGraph) Tools() []ToolDef {
 				mcp.WithString("message_id", mcp.Required(), mcp.Description("Message ID (e.g. from search_messages or a conversation's messageIds)")),
 			),
 			Handler: mg.handleGetMessage,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("archive_conversation",
@@ -184,6 +198,7 @@ func (mg *MicrosoftGraph) Tools() []ToolDef {
 				mcp.WithString("conversation_id", mcp.Required(), mcp.Description("Conversation ID")),
 			),
 			Handler: mg.handleArchiveConversation,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("delete_conversation",
@@ -191,6 +206,7 @@ func (mg *MicrosoftGraph) Tools() []ToolDef {
 				mcp.WithString("conversation_id", mcp.Required(), mcp.Description("Conversation ID")),
 			),
 			Handler: mg.handleDeleteConversation,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("create_reply_draft",
@@ -200,6 +216,7 @@ func (mg *MicrosoftGraph) Tools() []ToolDef {
 				attachmentsOption(graphAttachmentsDescription),
 			),
 			Handler: mg.handleCreateReplyDraft,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("create_draft",
@@ -212,6 +229,7 @@ func (mg *MicrosoftGraph) Tools() []ToolDef {
 				attachmentsOption(graphAttachmentsDescription),
 			),
 			Handler: mg.handleCreateDraft,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("create_forward_draft",
@@ -224,6 +242,7 @@ func (mg *MicrosoftGraph) Tools() []ToolDef {
 				attachmentsOption(graphAttachmentsDescription),
 			),
 			Handler: mg.handleCreateForwardDraft,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("send_draft",
@@ -231,6 +250,7 @@ func (mg *MicrosoftGraph) Tools() []ToolDef {
 				mcp.WithString("draft_id", mcp.Required(), mcp.Description("Draft message ID returned by create_draft / create_reply_draft / create_forward_draft")),
 			),
 			Handler: mg.handleSendDraft,
+			Access:  AccessWrite,
 		},
 		{
 			Tool: mcp.NewTool("list_attachments",
@@ -238,6 +258,7 @@ func (mg *MicrosoftGraph) Tools() []ToolDef {
 				mcp.WithString("message_id", mcp.Required(), mcp.Description("Message ID")),
 			),
 			Handler: mg.handleListAttachments,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("get_attachment",
@@ -247,6 +268,7 @@ func (mg *MicrosoftGraph) Tools() []ToolDef {
 				mcp.WithString("output_file", mcp.Description("Save the file attachment instead of returning its bytes: an absolute path on the machine running mux (on Windows with a drive letter, C:\\…; ~/ expands to the home directory) — it must not exist, missing directories are created — or \"blob\" for a blob you fetch from mux. From a sandbox, give the shared folder's path on that machine, not where the folder is mounted for you; the path in the result is the machine's too. A stdio instance without its HTTP listener has no blob store; there a path keeps the bytes out of the response, and is the only way for an attachment over 6 MiB.")),
 			),
 			Handler: mg.handleGetAttachment,
+			Access:  AccessRead,
 		},
 	}
 	tools = append(tools, mg.sharePointTools()...)
@@ -302,7 +324,7 @@ func (mg *MicrosoftGraph) handleAuthLogin(ctx context.Context, _ mcp.CallToolReq
 		"scope":     {mg.scopes},
 	}
 
-	resp, err := mg.client.PostForm(graphAuthURL+"/devicecode", form)
+	resp, err := mg.postForm(ctx, graphAuthURL+"/devicecode", form)
 	if err != nil {
 		return mcp.NewToolResultError("device code request failed: " + err.Error()), nil
 	}
@@ -343,7 +365,9 @@ func (mg *MicrosoftGraph) handleAuthPoll(ctx context.Context, req mcp.CallToolRe
 		"device_code": {deviceCode},
 	}
 
-	resp, err := mg.client.PostForm(graphAuthURL+"/token", form)
+	// Not ended with the call: the answer to a redeemed device code carries
+	// the tokens, and they are issued once.
+	resp, err := mg.postForm(context.WithoutCancel(ctx), graphAuthURL+"/token", form)
 	if err != nil {
 		return mcp.NewToolResultError("token poll failed: " + err.Error()), nil
 	}
@@ -659,6 +683,7 @@ func (mg *MicrosoftGraph) handleCreateReplyDraft(ctx context.Context, req mcp.Ca
 	}
 	files, err := parseGraphAttachments(req)
 	if err != nil {
+		markAttachmentRefusal(ctx, err)
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
@@ -700,6 +725,7 @@ func (mg *MicrosoftGraph) handleCreateDraft(ctx context.Context, req mcp.CallToo
 	}
 	files, err := parseGraphAttachments(req)
 	if err != nil {
+		markAttachmentRefusal(ctx, err)
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
@@ -755,6 +781,7 @@ func (mg *MicrosoftGraph) handleCreateForwardDraft(ctx context.Context, req mcp.
 	}
 	files, err := parseGraphAttachments(req)
 	if err != nil {
+		markAttachmentRefusal(ctx, err)
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
@@ -861,7 +888,10 @@ func (mg *MicrosoftGraph) refreshAccessToken(ctx context.Context, refreshToken s
 		"scope":         {mg.scopes},
 	}
 
-	resp, err := mg.client.PostForm(graphAuthURL+"/token", form)
+	// Not ended with the call that happened to trigger it: the refreshed
+	// token serves every call, and the answer may carry a rotated refresh
+	// token that has to be stored. The client's timeout bounds the request.
+	resp, err := mg.postForm(context.WithoutCancel(ctx), graphAuthURL+"/token", form)
 	if err != nil {
 		return fmt.Errorf("refresh request: %w", err)
 	}
@@ -885,7 +915,7 @@ func (mg *MicrosoftGraph) refreshAccessToken(ctx context.Context, refreshToken s
 	// Store rotated refresh token
 	if tokenResp.RefreshToken != "" {
 		if err := config.SaveSecret(mg.name+"-oauth-refresh-token", tokenResp.RefreshToken); err != nil {
-			log.Printf("[mux] microsoft-graph %q: failed to persist refresh token: %v", mg.name, err)
+			graphLog.WarnContext(ctx, "persisting the rotated refresh token failed", "connection", mg.name, logging.Err(err))
 		}
 	}
 
@@ -895,6 +925,18 @@ func (mg *MicrosoftGraph) refreshAccessToken(ctx context.Context, refreshToken s
 	mg.mu.Unlock()
 
 	return nil
+}
+
+// postForm posts a form to the identity platform, as http.Client.PostForm
+// does, with a context: the request is recorded as an operation of the call
+// ctx belongs to.
+func (mg *MicrosoftGraph) postForm(ctx context.Context, endpoint string, form url.Values) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return mg.client.Do(req)
 }
 
 func (mg *MicrosoftGraph) doGraph(ctx context.Context, method, path string, body any) ([]byte, int, error) {
@@ -973,7 +1015,7 @@ func (mg *MicrosoftGraph) getConversationMessages(ctx context.Context, convID, f
 
 	matched, err := mg.collectMessages(ctx, fmt.Sprintf("%s?$filter=%s&$select=%s&$top=%d", basePath, conversationFilter(convID), selectFields, pageSize), convID, 8)
 	if err != nil {
-		log.Printf("[graph] conversation filter failed, scanning instead: %v", err)
+		graphLog.WarnContext(ctx, "conversation filter failed, scanning instead", "connection", mg.name, logging.Err(err))
 		matched, err = mg.collectMessages(ctx, fmt.Sprintf("%s?$orderby=receivedDateTime+desc&$select=%s&$top=%d", basePath, selectFields, pageSize), convID, 4)
 		if err != nil {
 			return nil, err
@@ -1290,7 +1332,7 @@ func (mg *MicrosoftGraph) handleGetAttachment(ctx context.Context, req mcp.CallT
 	// trip. writeOutputFile's O_EXCL stays the authority.
 	outputFile := strings.TrimSpace(req.GetString("output_file", ""))
 	if outputFile != "" {
-		if _, err := validateOutputFile(outputFile); err != nil {
+		if _, err := validateOutputFile(ctx, outputFile); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 	}
@@ -1368,7 +1410,7 @@ func (mg *MicrosoftGraph) handleGetAttachment(ctx context.Context, req mcp.CallT
 
 	switch {
 	case toPath:
-		path, n, err := writeOutputFile(outputFile, body)
+		path, n, err := writeOutputFile(ctx, outputFile, body)
 		if err != nil {
 			return mcp.NewToolResultError(graphDownloadFailure(dlCtx, body, err)), nil
 		}

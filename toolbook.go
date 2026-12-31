@@ -2,7 +2,6 @@ package main
 
 import (
 	"io"
-	"log"
 	"sync"
 
 	"github.com/mark3labs/mcp-go/server"
@@ -52,7 +51,7 @@ func (b *toolBook) remove(s *server.MCPServer, conn string) {
 	defer b.mu.Unlock()
 	if names := b.tools[conn]; len(names) > 0 && s != nil {
 		s.DeleteTools(names...)
-		log.Printf("[mux] Unregistered %d tools for %s", len(names), conn)
+		logger.Info("connection unregistered", "connection", conn, "tools", len(names))
 	}
 	delete(b.tools, conn)
 	for _, c := range b.closers[conn] {

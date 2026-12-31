@@ -2,11 +2,11 @@ package tools
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
 	"mime"
 	"net/http"
 	"os"
@@ -16,7 +16,12 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
+
+// outputLog reports files that tools write on the machine running mux.
+var outputLog = logging.For("output")
 
 // validateOutputFile expands and checks an output_file argument, returning the
 // path to write to. Callers use it *before* firing a request whose result is
@@ -26,7 +31,10 @@ import (
 // The same checks run again in writeOutputFile (through saveResponseToFile,
 // or called directly with bytes a tool already holds), which is the
 // authority: O_EXCL there decides the race, this is only the early exit.
-func validateOutputFile(outputFile string) (string, error) {
+//
+// One of its errors is a refusal rather than an unusable argument — a path
+// in mux's own state directory — and marks the call as refused.
+func validateOutputFile(ctx context.Context, outputFile string) (string, error) {
 	if wantsBlobOutput(outputFile) {
 		if blobStore == nil {
 			return "", errors.New("output_file \"blob\": no blob store — this mux serves stdio without its HTTP listener; pass an absolute path instead")
@@ -36,6 +44,11 @@ func validateOutputFile(outputFile string) (string, error) {
 	clean := filepath.Clean(config.ExpandHome(outputFile))
 	if !filepath.IsAbs(clean) {
 		return "", fmt.Errorf("output_file must be an absolute path: %s", outputFile)
+	}
+	if insideOwnFiles(clean) {
+		err := errOwnFiles("output_file", clean)
+		telemetry.MarkRefused(ctx, telemetry.RefusedPath, err.Error())
+		return "", err
 	}
 	if _, err := os.Stat(clean); err == nil {
 		return "", fmt.Errorf("output_file already exists (refusing to overwrite): %s", clean)
@@ -74,7 +87,7 @@ func saveResponseToFileNamed(resp *http.Response, contentType, outputFile, note,
 	if wantsBlobOutput(outputFile) {
 		return storeResponseAsBlob(resp, contentType, name, "output_file", note, false)
 	}
-	clean, n, err := writeOutputFile(outputFile, resp.Body)
+	clean, n, err := writeOutputFile(responseContext(resp), outputFile, resp.Body)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -89,11 +102,15 @@ func saveResponseToFileNamed(resp *http.Response, contentType, outputFile, note,
 // Safety as for saveResponseToFile: O_EXCL refuses to overwrite and decides
 // the race with validateOutputFile's early check; it is not a sandbox. A
 // half-written file is removed, so a retry is not blocked by O_EXCL.
-func writeOutputFile(outputFile string, src io.Reader) (string, int64, error) {
+func writeOutputFile(ctx context.Context, outputFile string, src io.Reader) (string, int64, error) {
 	expanded := config.ExpandHome(outputFile)
 	clean := filepath.Clean(expanded)
 	if !filepath.IsAbs(clean) {
 		return "", 0, fmt.Errorf("output_file must be an absolute path: %s", expanded)
+	}
+	if insideOwnFiles(clean) {
+		telemetry.MarkRefused(ctx, telemetry.RefusedPath, errOwnFiles("output_file", clean).Error())
+		return "", 0, errOwnFiles("output_file", clean)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(clean), 0o755); err != nil {
@@ -113,19 +130,113 @@ func writeOutputFile(outputFile string, src io.Reader) (string, int64, error) {
 		os.Remove(clean)
 		return "", 0, fmt.Errorf("write file: %w", err)
 	}
-	logFileWritten(clean, n)
+	recordFileWritten(ctx, clean, n)
 	return clean, n, nil
 }
 
-// logFileWritten records in mux's log that a tool left a file on the disk of
-// the machine running mux — at a path a tool argument named, or in the
-// output directory of a stdio instance. An agent decides these paths, and
-// what it writes may come from outside (a mail attachment, a download); the
-// line is what lets the owner of the machine see afterwards what landed
-// where. The path is quoted: it is free-form and must not be able to forge
-// a further log line.
-func logFileWritten(path string, n int64) {
-	log.Printf("[output] wrote %q (%d bytes)", path, n)
+// recordFileWritten records that a tool left a file on the disk of the
+// machine running mux — at a path a tool argument named, or in the output
+// directory of a stdio instance. An agent decides these paths, and what it
+// writes may come from outside (a mail attachment, a download); the record is
+// what lets the owner of the machine see afterwards what landed where. It
+// goes to the activity of the call and, as one line, to the log.
+//
+// Every place that writes a file for a tool calls this once the file is
+// complete.
+func recordFileWritten(ctx context.Context, path string, n int64) {
+	telemetry.FileWritten(ctx, path, n)
+	// Logged under the call, not under the request that fetched the
+	// content: the records of a call are found by the ID of the call.
+	outputLog.InfoContext(telemetry.CallContext(ctx), "file written", "path", path, "bytes", n)
+}
+
+// responseContext returns the context of the request a response answers: the
+// context of the tool call the request was made for. A response built by hand
+// has none.
+func responseContext(resp *http.Response) context.Context {
+	if resp != nil && resp.Request != nil {
+		return resp.Request.Context()
+	}
+	return context.Background()
+}
+
+// insideOwnFiles reports whether path lies in one of mux's own directories:
+// the configuration directory, which holds its credentials, or the state
+// directory, which holds its log, its activity journal and the blob store.
+//
+// A path argument reads and writes whatever mux can — that is documented.
+// These directories are the exception. A tool that could read there could
+// send the credentials of every connection, or the activity of every
+// session, somewhere else; one that could write there could plant records
+// in the journal or a configuration for the next start.
+func insideOwnFiles(path string) bool {
+	return insideOwnState(path) || insideOwnConfig(path)
+}
+
+// insideOwnState reports whether path lies in mux's state directory.
+func insideOwnState(path string) bool {
+	// A hard link is the same file under another name, wherever the name
+	// is — the output directory included.
+	for _, dir := range []string{config.StateDir(), config.LogDir()} {
+		if sameAsFileIn(path, dir) {
+			return true
+		}
+	}
+	// Where state and configuration share a directory, the directory mux
+	// writes results to lies in it. It stays usable.
+	if out := defaultOutputDir(); liesWithin(path, out) || below(path, out) {
+		return false
+	}
+	for _, dir := range []string{config.StateDir(), config.LogDir()} {
+		if liesIn(path, dir) {
+			return true
+		}
+	}
+	return false
+}
+
+// liesIn reports whether path lies in dir — as the file system sees it when
+// dir exists, by its name when it does not: a directory mux has not created
+// yet is its own all the same, and the first file in it must not be one a
+// tool put there.
+func liesIn(path, dir string) bool {
+	if _, err := os.Stat(dir); err != nil {
+		return belowByName(path, dir)
+	}
+	return liesWithin(path, dir)
+}
+
+// belowByName reports whether path is dir or lies below it, by the names
+// alone and whatever their case: nothing is there yet to ask the file
+// system about, and on a file system that ignores case "MUX" would become
+// the directory. Erring on this side refuses a path next door that differs
+// in case only.
+func belowByName(path, dir string) bool {
+	rel, err := filepath.Rel(strings.ToLower(resolveExisting(dir)), strings.ToLower(resolveExisting(path)))
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// sameAsFileIn reports whether path is one of the files that lie directly in
+// dir, under another name: a hard link is the same file wherever its name is.
+func sameAsFileIn(path, dir string) bool {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if own, err := e.Info(); err == nil && os.SameFile(fi, own) {
+			return true
+		}
+	}
+	return false
+}
+
+func errOwnFiles(argument, path string) error {
+	return fmt.Errorf("%s: %s lies in one of mux's own directories — its configuration and credentials, its log and activity journal — where tools neither read nor write", argument, path)
 }
 
 // saveResponseToGeneratedFile streams an HTTP response body to a fresh file in
@@ -162,7 +273,7 @@ func saveResponseToGeneratedFile(resp *http.Response, contentType, dir, pattern 
 		}
 		return mcp.NewToolResultText(fmt.Sprintf("HTTP %d %s\n\nEmpty response body, nothing written", resp.StatusCode, resp.Status)), nil
 	}
-	logFileWritten(name, n)
+	recordFileWritten(responseContext(resp), name, n)
 
 	return mcp.NewToolResultText(responseFileResult(resp, contentType, name, n,
 		"No output_file given and no blob store (stdio instance) — written to the mux output directory. Pass output_file to choose the destination.")), nil

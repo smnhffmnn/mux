@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -201,8 +201,7 @@ func (h *Hyperbrowser) evaluateInSession(ctx context.Context, hyperbrowserSessio
 		return nil, fmt.Errorf("Target.attachToTarget returned empty sessionId")
 	}
 	// Detach when we're done so the per-call attach doesn't leak across
-	// subsequent cdp_evaluate calls. Best-effort; errors here are logged
-	// via stderr if MUX_CDP_DEBUG is set but otherwise ignored.
+	// subsequent cdp_evaluate calls. Best-effort; errors here are ignored.
 	defer func() {
 		detachCtx, c := context.WithTimeout(context.Background(), 5*time.Second)
 		defer c()
@@ -306,9 +305,14 @@ func (h *Hyperbrowser) getOrCreateCDPSession(ctx context.Context, hyperbrowserSe
 	if err != nil {
 		return nil, err
 	}
-	if dbg := os.Getenv("MUX_CDP_DEBUG"); dbg != "" {
-		fmt.Fprintf(os.Stderr, "[cdp] dial(session=%s): %s\n", hyperbrowserSessionID, wsEndpoint)
+	// The endpoint is handed out by the Hyperbrowser API and carries the
+	// credential for the session: only host and path are logged, never the
+	// query.
+	var wsHost, wsPath string
+	if u, err := url.Parse(wsEndpoint); err == nil {
+		wsHost, wsPath = u.Host, u.Path
 	}
+	hyperbrowserLog.DebugContext(ctx, "dialing the CDP endpoint", "session", hyperbrowserSessionID, "host", wsHost, "path", wsPath)
 	conn, _, err := websocket.Dial(ctx, wsEndpoint, &websocket.DialOptions{HTTPClient: h.client})
 	if err != nil {
 		return nil, fmt.Errorf("connect to wsEndpoint: %w", err)

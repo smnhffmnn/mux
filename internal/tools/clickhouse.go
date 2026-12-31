@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,11 +15,16 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 type ClickHouse struct {
 	db              *sql.DB
 	defaultDatabase string
+
+	// Where the statements of this connection are recorded as going.
+	host string
+	port int
 }
 
 func NewClickHouse(conn config.Connection, dialer Dialer) (*ClickHouse, error) {
@@ -26,7 +33,17 @@ func NewClickHouse(conn config.Connection, dialer Dialer) (*ClickHouse, error) {
 	db.SetMaxIdleConns(2)
 	db.SetConnMaxLifetime(5 * time.Minute)
 
-	return &ClickHouse{db: db, defaultDatabase: conn.Database}, nil
+	return &ClickHouse{db: db, defaultDatabase: conn.Database, host: conn.Host, port: conn.Port}, nil
+}
+
+// startStatement opens the operation of one statement. database is the one
+// the statement is about where the tool knows it, else the connection's
+// default — a query may name any other.
+func (c *ClickHouse) startStatement(ctx context.Context, database, statement string) (context.Context, *telemetry.Operation) {
+	if database == "" {
+		database = c.defaultDatabase
+	}
+	return telemetry.StartDB(ctx, telemetry.DBClickHouse, database, c.host, c.port, statement)
 }
 
 // OpenClickHouseDB creates a *sql.DB using clickhouse.OpenDB with explicit
@@ -38,7 +55,7 @@ func OpenClickHouseDB(conn config.Connection, dialer Dialer) *sql.DB {
 	}
 
 	opts := &clickhouse.Options{
-		Addr: []string{fmt.Sprintf("%s:%d", conn.Host, conn.Port)},
+		Addr: []string{net.JoinHostPort(bareHost(conn.Host), strconv.Itoa(conn.Port))},
 		Auth: clickhouse.Auth{
 			Database: conn.Database,
 			Username: conn.User,
@@ -66,12 +83,14 @@ func (c *ClickHouse) Tools() []ToolDef {
 				mcp.WithString("query", mcp.Required(), mcp.Description("SQL SELECT query to execute")),
 			),
 			Handler: c.handleQuery,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("list_databases",
 				mcp.WithDescription("List all databases on the ClickHouse server."),
 			),
 			Handler: c.handleListDatabases,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("list_tables",
@@ -79,6 +98,7 @@ func (c *ClickHouse) Tools() []ToolDef {
 				mcp.WithString("database", mcp.Description("Database name to list tables from. Omit to list tables from all databases.")),
 			),
 			Handler: c.handleListTables,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("describe_table",
@@ -86,6 +106,7 @@ func (c *ClickHouse) Tools() []ToolDef {
 				mcp.WithString("table", mcp.Required(), mcp.Description("Table name, optionally qualified as 'database.table'")),
 			),
 			Handler: c.handleDescribeTable,
+			Access:  AccessRead,
 		},
 	}
 }
@@ -97,33 +118,40 @@ func (c *ClickHouse) handleQuery(ctx context.Context, req mcp.CallToolRequest) (
 	}
 
 	if !isReadQuery(query) {
-		return mcp.NewToolResultError("only SELECT queries are allowed"), nil
+		return telemetry.Refuse(ctx, telemetry.RefusedPolicy, "only SELECT queries are allowed"), nil
+	}
+	if insertBehindWith(query) {
+		return telemetry.Refuse(ctx, telemetry.RefusedPolicy, "a statement that begins with WITH and names INSERT is not run by the query tool: ClickHouse takes a WITH clause in front of an INSERT"), nil
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
+	ctx, op := c.startStatement(ctx, "", query)
 	rows, err := c.db.QueryContext(ctx, query)
 	if err != nil {
+		op.End(err)
 		return mcp.NewToolResultError(fmt.Sprintf("query error: %v", err)), nil
 	}
 	defer rows.Close()
 
-	return rowsToJSON(rows)
+	return finishRows(rows, op), nil
 }
 
 func (c *ClickHouse) handleListDatabases(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	rows, err := c.db.QueryContext(ctx,
-		"SELECT name, engine, comment FROM system.databases ORDER BY name")
+	const statement = "SELECT name, engine, comment FROM system.databases ORDER BY name"
+	ctx, op := c.startStatement(ctx, "", statement)
+	rows, err := c.db.QueryContext(ctx, statement)
 	if err != nil {
+		op.End(err)
 		return mcp.NewToolResultError(fmt.Sprintf("error listing databases: %v", err)), nil
 	}
 	defer rows.Close()
 
-	return rowsToJSON(rows)
+	return finishRows(rows, op), nil
 }
 
 func (c *ClickHouse) handleListTables(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -145,13 +173,15 @@ func (c *ClickHouse) handleListTables(ctx context.Context, req mcp.CallToolReque
 		query = "SELECT database, name, engine, total_rows, total_bytes FROM system.tables WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') ORDER BY database, name"
 	}
 
+	ctx, op := c.startStatement(ctx, database, query)
 	rows, err := c.db.QueryContext(ctx, query)
 	if err != nil {
+		op.End(err)
 		return mcp.NewToolResultError(fmt.Sprintf("error listing tables: %v", err)), nil
 	}
 	defer rows.Close()
 
-	return rowsToJSON(rows)
+	return finishRows(rows, op), nil
 }
 
 func (c *ClickHouse) handleDescribeTable(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -183,42 +213,48 @@ func (c *ClickHouse) handleDescribeTable(ctx context.Context, req mcp.CallToolRe
 		database, tableName,
 	)
 
+	ctx, op := c.startStatement(ctx, database, query)
 	rows, err := c.db.QueryContext(ctx, query)
 	if err != nil {
+		op.End(err)
 		return mcp.NewToolResultError(fmt.Sprintf("error describing table: %v", err)), nil
 	}
 	defer rows.Close()
 
-	cols, _ := rows.Columns()
-	var results []map[string]any
-	for rows.Next() {
-		values := make([]any, len(cols))
-		ptrs := make([]any, len(cols))
-		for i := range values {
-			ptrs[i] = &values[i]
-		}
-		if err := rows.Scan(ptrs...); err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("scan error: %v", err)), nil
-		}
-		row := make(map[string]any)
-		for i, col := range cols {
-			v := values[i]
-			if b, ok := v.([]byte); ok {
-				v = string(b)
-			}
-			row[col] = v
-		}
-		results = append(results, row)
+	results, err := readRows(rows)
+	op.RowsReturned(int64(len(results)))
+	if err != nil {
+		op.End(err)
+		return mcp.NewToolResultError(err.Error()), nil
 	}
-
-	if results == nil {
+	if len(results) == 0 {
+		op.End(nil)
 		return mcp.NewToolResultError(fmt.Sprintf("table '%s' not found", table)), nil
 	}
+	op.End(nil)
 
-	data, _ := json.MarshalIndent(results, "", "  ")
+	data, err := json.MarshalIndent(results, "", "  ")
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("result cannot be written as JSON: %v", err)), nil
+	}
 	return mcp.NewToolResultText(string(data)), nil
 }
 
 func (c *ClickHouse) Close() error {
 	return c.db.Close()
 }
+
+// insertBehindWith reports whether a statement begins with WITH and holds
+// the word INSERT anywhere. ClickHouse has no read-only transaction to run a
+// query in, and it takes a WITH clause in front of an INSERT: the first word
+// alone would let a write through as a read. The whole text is searched —
+// also its comments and its literals, as for OUTFILE on MariaDB — because
+// where the server sees a comment is the server's to say.
+func insertBehindWith(statement string) bool {
+	// The first word as isReadQuery reads it: whatever that takes for
+	// blank in front of the statement is blank here too.
+	first := strings.ToUpper(strings.TrimSpace(statement))
+	return strings.HasPrefix(first, "WITH") && insertWord.MatchString(statement)
+}
+
+var insertWord = regexp.MustCompile(`(?i)\binsert\b`)

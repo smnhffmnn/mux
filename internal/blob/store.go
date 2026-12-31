@@ -30,7 +30,19 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/smnhffmnn/mux/internal/logging"
 )
+
+// logger records what happens to blobs — stored, deleted and why — and the
+// cleanup that failed. It names a blob by id, size and name hint, never by
+// content.
+var logger = logging.For("blob")
+
+// guardLog reports requests the guard in http.go refused. The guard stands
+// in front of routes of several packages, so it speaks for the listener, not
+// for the blob store.
+var guardLog = logging.For("mux")
 
 // Kind tells a single file from an unpacked directory tree.
 type Kind string
@@ -172,10 +184,13 @@ func Open(root string, opts Options) (*Store, error) {
 }
 
 // reapStaleDirs removes the per-process directories under root whose process
-// no longer exists. A directory whose name is not a pid is left alone.
+// no longer exists. A directory whose name is not a pid is left alone. A
+// directory that cannot be removed stays and is logged: it may hold what an
+// earlier process stored.
 func reapStaleDirs(root string) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
+		logger.Warn("could not list the blob directory, leftovers of earlier processes stay", "path", root, logging.Err(err))
 		return
 	}
 	for _, e := range entries {
@@ -187,7 +202,10 @@ func reapStaleDirs(root string) {
 			continue
 		}
 		if !processAlive(pid) {
-			os.RemoveAll(filepath.Join(root, e.Name()))
+			stale := filepath.Join(root, e.Name())
+			if err := os.RemoveAll(stale); err != nil {
+				logger.Warn("could not remove the blob directory of a process that is gone", "path", stale, logging.Err(err))
+			}
 		}
 	}
 }
@@ -322,8 +340,22 @@ func (s *Store) commit(info *Info) error {
 	now := s.now()
 	info.Created = now
 	info.Expires = now.Add(s.ttl)
-	var gone []string
-	defer func() { reap(gone) }()
+	var (
+		gone         []removed
+		evicted      int
+		evictedBytes int64
+		stored       bool
+	)
+	// Runs after the lock is released: deleting and logging happen outside it.
+	defer func() {
+		reap(gone)
+		if evicted > 0 {
+			logger.Info("blobs evicted to make room", "count", evicted, "bytes", evictedBytes)
+		}
+		if stored {
+			logStored(info)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	gone = s.expireLocked(now)
@@ -335,11 +367,26 @@ func (s *Store) commit(info *Info) error {
 		if oldest == nil {
 			break
 		}
-		gone = append(gone, s.removeLocked(oldest))
+		evicted++
+		evictedBytes += oldest.Size
+		gone = append(gone, s.removeLocked(oldest, reasonEvicted))
 	}
 	s.blobs[info.ID] = info
 	s.total += info.Size
+	stored = true
 	return nil
+}
+
+// logStored records a blob that became available.
+func logStored(info *Info) {
+	attrs := []any{"id", info.ID, "bytes", info.Size}
+	if info.Name != "" {
+		attrs = append(attrs, "name", info.Name)
+	}
+	if info.Kind == KindTree {
+		attrs = append(attrs, "tree", true)
+	}
+	logger.Debug("blob stored", attrs...)
 }
 
 // Get returns the description of a live blob.
@@ -391,11 +438,17 @@ func (s *Store) Open(id string) (io.ReadCloser, *Info, error) {
 
 // Delete removes a blob. Deleting an unknown id is not an error: the caller
 // wanted it gone, and it is.
-func (s *Store) Delete(id string) {
+func (s *Store) Delete(id string) { s.remove(id, reasonDeleted) }
+
+// Consume removes a blob that a write has used up — a deploy, an upload, a
+// set of secrets. It is Delete under the name the log tells the two apart by.
+func (s *Store) Consume(id string) { s.remove(id, reasonConsumed) }
+
+func (s *Store) remove(id, reason string) {
 	s.mu.Lock()
-	var gone []string
+	var gone []removed
 	if info, ok := s.blobs[id]; ok {
-		gone = append(gone, s.removeLocked(info))
+		gone = append(gone, s.removeLocked(info, reason))
 	}
 	s.mu.Unlock()
 	reap(gone)
@@ -456,13 +509,29 @@ func (s *Store) Run(done <-chan struct{}, interval time.Duration) {
 	}
 }
 
-// expireLocked drops every blob past its expiry and returns the paths the
-// caller deletes once the lock is released.
-func (s *Store) expireLocked(now time.Time) []string {
-	var gone []string
+// Why a blob left the store, as the "reason" of a "blob deleted" record.
+const (
+	reasonConsumed = "consumed" // a write used it up
+	reasonDeleted  = "deleted"  // somebody asked for it to go
+	reasonExpired  = "expired"  // it outlived its TTL
+	reasonEvicted  = "evicted"  // the store needed the room
+)
+
+// removed is a blob the store has forgotten: where its bytes are now, and why
+// it went. reap deletes the bytes and logs the removal.
+type removed struct {
+	id     string
+	path   string
+	reason string
+}
+
+// expireLocked drops every blob past its expiry and returns what the caller
+// reaps once the lock is released.
+func (s *Store) expireLocked(now time.Time) []removed {
+	var gone []removed
 	for _, info := range s.blobs {
 		if !now.Before(info.Expires) {
-			gone = append(gone, s.removeLocked(info))
+			gone = append(gone, s.removeLocked(info, reasonExpired))
 		}
 	}
 	return gone
@@ -480,8 +549,8 @@ func (s *Store) oldestLocked() *Info {
 
 // removeLocked forgets a blob and renames its file or tree out of the way, so
 // that deleting it — slow for a tree of many files — can happen without the
-// lock. It returns the renamed path; reap deletes it.
-func (s *Store) removeLocked(info *Info) string {
+// lock. It returns the renamed path with the reason; reap deletes it.
+func (s *Store) removeLocked(info *Info, reason string) removed {
 	delete(s.blobs, info.ID)
 	s.total -= info.Size
 	var p string
@@ -493,16 +562,20 @@ func (s *Store) removeLocked(info *Info) string {
 	gone := filepath.Join(s.dir, "gone-"+info.ID)
 	if err := os.Rename(p, gone); err != nil {
 		// A file still open on Windows, or already gone: delete in place.
-		return p
+		return removed{id: info.ID, path: p, reason: reason}
 	}
-	return gone
+	return removed{id: info.ID, path: gone, reason: reason}
 }
 
-// reap deletes what removeLocked renamed away. Errors are not reported: the
-// entry is already forgotten, and the next Open clears the directory.
-func reap(paths []string) {
-	for _, p := range paths {
-		os.RemoveAll(p)
+// reap deletes what removeLocked renamed away and logs each removal. A
+// failure is logged, not returned: the entry is already forgotten, and the
+// next Open clears the directory — until then the bytes stay on disk.
+func reap(gone []removed) {
+	for _, r := range gone {
+		if err := os.RemoveAll(r.path); err != nil {
+			logger.Warn("could not remove a deleted blob from disk", "id", r.id, "path", r.path, logging.Err(err))
+		}
+		logger.Debug("blob deleted", "id", r.id, "reason", r.reason)
 	}
 }
 

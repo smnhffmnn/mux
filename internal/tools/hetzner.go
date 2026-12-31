@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // The hetzner-cloud connection type puts one Hetzner Cloud project behind
@@ -650,7 +651,7 @@ func NewHetznerCloud(conn config.Connection, dialer Dialer) (*HetznerCloud, erro
 		guards:         guards,
 		// Redirects are not followed: the token would travel to wherever the
 		// response points, and the API answers no 3xx.
-		client: &http.Client{Transport: transport, Timeout: hcRequestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error {
+		client: &http.Client{Transport: telemetry.Transport(transport), Timeout: hcRequestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}},
 		poll: hcPollIntervals,
@@ -1068,30 +1069,43 @@ func hcName(obj map[string]any) string {
 // --- Guards ---
 
 // permit checks the class of an operation against read_only and
-// allow_lifecycle. what names the operation for the message.
-func (h *HetznerCloud) permit(class hcClass, what string) error {
+// allow_lifecycle. what names the operation for the message. A refusal is
+// recorded on the call ctx belongs to.
+func (h *HetznerCloud) permit(ctx context.Context, class hcClass, what string) error {
+	reason, err := h.permitted(class, what)
+	if err != nil {
+		telemetry.MarkRefused(ctx, reason, err.Error())
+	}
+	return err
+}
+
+// permitted is the check behind permit: the error for the agent and the
+// reason the call is refused for (telemetry.RefusedReadOnly, RefusedPolicy),
+// without recording anything.
+func (h *HetznerCloud) permitted(class hcClass, what string) (reason string, err error) {
 	switch class {
 	case hcRead:
-		return nil
+		return "", nil
 	case hcWrite:
 		if h.readOnly {
-			return fmt.Errorf("%s is refused: this connection is read-only (read_only = true)", what)
+			return telemetry.RefusedReadOnly, fmt.Errorf("%s is refused: this connection is read-only (read_only = true)", what)
 		}
-		return nil
+		return "", nil
 	default:
 		if h.readOnly {
-			return fmt.Errorf("%s is refused: this connection is read-only (read_only = true)", what)
+			return telemetry.RefusedReadOnly, fmt.Errorf("%s is refused: this connection is read-only (read_only = true)", what)
 		}
 		if !h.allowLifecycle {
-			return fmt.Errorf("%s is refused: it costs money or destroys data or availability, and this connection does not allow lifecycle operations (allow_lifecycle is off) — a human switches it on in mux's configuration for this connection", what)
+			return telemetry.RefusedPolicy, fmt.Errorf("%s is refused: it costs money or destroys data or availability, and this connection does not allow lifecycle operations (allow_lifecycle is off) — a human switches it on in mux's configuration for this connection", what)
 		}
-		return nil
+		return "", nil
 	}
 }
 
 // protect refuses an operation on a protected resource. The name comes from
 // the object when the caller has it, from the path when the id is a name
-// (zones), otherwise from one read of the resource.
+// (zones), otherwise from one read of the resource. A refusal is recorded on
+// the call ctx belongs to; a guard that could not be checked is an error.
 func (h *HetznerCloud) protect(ctx context.Context, res *hcResource, id string, obj map[string]any) error {
 	if len(h.guards) == 0 {
 		return nil
@@ -1130,7 +1144,9 @@ func (h *HetznerCloud) protect(ctx context.Context, res *hcResource, id string, 
 	for _, g := range h.guards {
 		for _, c := range candidates {
 			if g.Matches(res.Kind, c) {
-				return fmt.Errorf("%s %q is protected on this connection (protected_resources) — mux does not change, act on or delete it", res.Kind, c)
+				err := fmt.Errorf("%s %q is protected on this connection (protected_resources) — mux does not change, act on or delete it", res.Kind, c)
+				telemetry.MarkRefused(ctx, telemetry.RefusedProtected, err.Error())
+				return err
 			}
 		}
 	}

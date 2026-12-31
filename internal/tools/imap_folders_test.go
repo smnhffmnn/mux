@@ -3,7 +3,9 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/mail"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -12,9 +14,68 @@ import (
 	imaplib "github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/backend/memory"
 	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/smnhffmnn/mux/internal/logging"
 )
 
 // --- Helpers ---
+
+// imapLogCapture is what the imap component logged during a test.
+type imapLogCapture struct {
+	entries func() []logging.Entry
+}
+
+// captureIMAPLog collects the records logged from here to the end of the
+// test.
+func captureIMAPLog(t *testing.T) imapLogCapture {
+	t.Helper()
+	entries, restore := logging.Capture()
+	t.Cleanup(restore)
+	return imapLogCapture{entries: entries}
+}
+
+// records returns the records of the imap component with the message.
+func (c imapLogCapture) records(message string) []logging.Entry {
+	var out []logging.Entry
+	for _, e := range c.entries() {
+		if e.Component == "imap" && e.Message == message {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// expect fails the test unless a record with the message, the level and the
+// attributes was logged. Numbers are int64, as the log holds them.
+func (c imapLogCapture) expect(t *testing.T, level slog.Level, message string, attrs map[string]any) {
+	t.Helper()
+	for _, e := range c.records(message) {
+		if e.Level != level {
+			continue
+		}
+		matches := true
+		for key, want := range attrs {
+			if got, ok := e.Attr(key); !ok || !reflect.DeepEqual(got, want) {
+				matches = false
+				break
+			}
+		}
+		if matches {
+			return
+		}
+	}
+	t.Errorf("the log lacks %s %q with %v, it holds:\n%s", level, message, attrs, c)
+}
+
+// String renders what was captured, one record per line.
+func (c imapLogCapture) String() string {
+	var b strings.Builder
+	for _, e := range c.entries() {
+		b.WriteString(e.Text(logging.TextOptions{}))
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
 
 // callList runs a tool handler whose result is a JSON list.
 func (f *mailFixture) callList(handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error), args map[string]any) ([]map[string]any, string) {
@@ -166,7 +227,7 @@ func TestIMAPArchiveAndDeleteFindFoldersBySpecialUse(t *testing.T) {
 			f.im.withoutMove = withoutMove
 			f.seed("INBOX", threadMessage)
 			f.seed("INBOX", strings.Replace(threadMessage, "Subject: Angebot", "Subject: Rechnung", 1))
-			logged := captureLog(t)
+			logged := captureIMAPLog(t)
 
 			res, errText := f.call(f.im.handleArchiveConversation, map[string]any{"conversation_id": conversationID(t)})
 			if errText != "" {
@@ -198,13 +259,8 @@ func TestIMAPArchiveAndDeleteFindFoldersBySpecialUse(t *testing.T) {
 				t.Errorf("the inbox holds %d messages, want the one that was there before", n)
 			}
 
-			for _, want := range []string{
-				`[imap] me@example.com: moved 1 message(s) from "INBOX" to "Ablage"`,
-				`[imap] me@example.com: moved 1 message(s) from "INBOX" to "Eimer"`,
-			} {
-				if !strings.Contains(logged.String(), want) {
-					t.Errorf("the log lacks %q:\n%s", want, logged.String())
-				}
+			for _, to := range []string{"Ablage", "Eimer"} {
+				logged.expect(t, slog.LevelInfo, "messages moved", map[string]any{"account": testAccount, "count": int64(1), "from": "INBOX", "to": to})
 			}
 		})
 	}
@@ -362,7 +418,7 @@ func TestIMAPMoveConversation(t *testing.T) {
 				t.Error("without create no folder may appear")
 			}
 
-			logged := captureLog(t)
+			logged := captureIMAPLog(t)
 			res, errText = f.call(f.im.handleMoveConversation, map[string]any{"conversation_id": conv, "folder": "Kunden/Alice", "create": true})
 			if errText != "" {
 				t.Fatal(errText)
@@ -373,9 +429,7 @@ func TestIMAPMoveConversation(t *testing.T) {
 			if n := len(f.messages("Kunden/Alice")); n != 2 {
 				t.Errorf("the new folder holds %d messages", n)
 			}
-			if !strings.Contains(logged.String(), `created folder "Kunden/Alice"`) {
-				t.Errorf("the log lacks the folder created:\n%s", logged.String())
-			}
+			logged.expect(t, slog.LevelInfo, "folder created", map[string]any{"folder": "Kunden/Alice"})
 		})
 	}
 }
@@ -414,7 +468,7 @@ func TestIMAPMoveRefusals(t *testing.T) {
 
 func TestIMAPCreateFolder(t *testing.T) {
 	f := newMailFixture(t, fixtureOptions{specials: map[string]string{}, mailboxes: []string{"Projekte"}})
-	logged := captureLog(t)
+	logged := captureIMAPLog(t)
 
 	res, errText := f.call(f.im.handleCreateFolder, map[string]any{"name": " Projekte/2026 "})
 	if errText != "" {
@@ -433,9 +487,7 @@ func TestIMAPCreateFolder(t *testing.T) {
 	if len(subscribed) != 1 || subscribed[0].Name() != "Projekte/2026" {
 		t.Errorf("the new folder must be subscribed, subscribed are %v", subscribed)
 	}
-	if !strings.Contains(logged.String(), `[imap] me@example.com: created folder "Projekte/2026"`) {
-		t.Errorf("the log lacks the folder created:\n%s", logged.String())
-	}
+	logged.expect(t, slog.LevelInfo, "folder created", map[string]any{"account": testAccount, "folder": "Projekte/2026"})
 
 	// A folder that exists is what the caller wanted, in whatever case.
 	res, errText = f.call(f.im.handleCreateFolder, map[string]any{"name": "projekte"})
@@ -460,7 +512,7 @@ func TestIMAPDeleteFolder(t *testing.T) {
 		mailboxes: []string{"Ablage", "Spam", "Trash", "Leer", "Voll", "Projekte", "Projekte/2026"},
 	})
 	f.seed("Voll", threadMessage)
-	logged := captureLog(t)
+	logged := captureIMAPLog(t)
 
 	res, errText := f.call(f.im.handleDeleteFolder, map[string]any{"name": "Leer"})
 	if errText != "" {
@@ -469,9 +521,7 @@ func TestIMAPDeleteFolder(t *testing.T) {
 	if res["deleted"] != "Leer" || slices.Contains(f.mailboxNames(), "Leer") {
 		t.Errorf("result = %v, mailboxes %v", res, f.mailboxNames())
 	}
-	if !strings.Contains(logged.String(), `[imap] me@example.com: deleted folder "Leer"`) {
-		t.Errorf("the log lacks the folder deleted:\n%s", logged.String())
-	}
+	logged.expect(t, slog.LevelInfo, "folder deleted", map[string]any{"account": testAccount, "folder": "Leer"})
 
 	refused := []struct {
 		name, want string
@@ -685,21 +735,43 @@ func TestIMAPMoveSparesWhatAnotherClientMarkedForDeletion(t *testing.T) {
 }
 
 func TestIMAPToolHints(t *testing.T) {
-	readOnly := map[string]bool{}
-	for _, td := range (&IMAP{}).Tools() {
-		readOnly[td.Tool.Name] = td.Tool.Annotations.ReadOnlyHint != nil && *td.Tool.Annotations.ReadOnlyHint
-	}
-	for _, name := range []string{"list_conversations", "get_conversation", "search_messages", "list_mailboxes", "list_attachments"} {
-		if !readOnly[name] {
-			t.Errorf("%s reads only and should say so", name)
+	// Every tool declares whether it reads or writes — with and without the
+	// send tools —, and the declaration is what becomes the readOnlyHint
+	// when the tool is registered. The one exception: a tool that reads and
+	// can be told where to put what it read.
+	access := map[string]string{}
+	for _, im := range []*IMAP{{}, {smtp: &smtpSettings{}}} {
+		for _, td := range im.Tools() {
+			if td.Access != AccessRead && td.Access != AccessWrite {
+				t.Errorf("%s declares access %q, want read or write", td.Tool.Name, td.Access)
+			}
+			access[td.Tool.Name] = td.Access
+			hint := td.Declare("mailbox_"+td.Tool.Name, "mailbox", "imap").Annotations.ReadOnlyHint
+			want := td.Access == AccessRead && td.Tool.Name != "get_attachment"
+			if hint == nil || *hint != want {
+				t.Errorf("%s: readOnlyHint %v, want %v (access %q)", td.Tool.Name, hint, want, td.Access)
+			}
 		}
 	}
-	// get_attachment writes a file when output_file names a path — with
-	// content a mail's sender chose.
-	for _, name := range []string{"get_attachment", "archive_conversation", "delete_conversation", "move_conversation", "create_folder", "delete_folder", "create_draft"} {
-		if readOnly[name] {
-			t.Errorf("%s changes something and must not claim to be read-only", name)
+	// get_attachment reads the mailbox. No read-only hint for it, though:
+	// with output_file it writes a file whose content a mail's sender chose,
+	// at a path the agent chose. Such a call is recorded as a write.
+	for _, name := range []string{"list_conversations", "get_conversation", "search_messages", "list_mailboxes", "list_attachments", "get_attachment"} {
+		if access[name] != AccessRead {
+			t.Errorf("%s reads only and should say so, it declares %q", name, access[name])
 		}
+	}
+	for _, name := range []string{
+		"archive_conversation", "delete_conversation", "move_conversation", "create_folder", "delete_folder",
+		"create_draft", "create_reply_draft", "create_forward_draft",
+		"send_draft", "send_message", "reply_send", "forward_send",
+	} {
+		if access[name] != AccessWrite {
+			t.Errorf("%s changes something and must say so, it declares %q", name, access[name])
+		}
+	}
+	if len(access) != 18 {
+		t.Errorf("%d tools, 18 are sorted above — sort the new one", len(access))
 	}
 	// What only adds — a file that must not exist yet, a folder, a draft —
 	// is not destructive; what moves or removes is.

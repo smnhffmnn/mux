@@ -17,6 +17,7 @@ import (
 
 	"github.com/smnhffmnn/mux/internal/blob"
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // Database migrations: the files under supabase/migrations/ of a checkout,
@@ -214,6 +215,11 @@ func sbMigrationsRootArg(raw string) (string, *blob.Info, error) {
 	if err != nil {
 		return "", nil, err
 	}
+	if info == nil {
+		if err := sbRefuseOwnStateDir("path", dir); err != nil {
+			return "", nil, err
+		}
+	}
 	root, err := sbMigrationsRoot(dir)
 	if err != nil && info != nil {
 		return "", nil, sbTreeError(err, dir, info)
@@ -228,7 +234,7 @@ func (s *Supabase) handleMigrationsPending(ctx context.Context, req mcp.CallTool
 	}
 	root, treeBlob, err := sbMigrationsRootArg(rawPath)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return sbPathError(ctx, err), nil
 	}
 	local, skipped, err := sbLocalMigrations(root)
 	if err != nil {
@@ -291,7 +297,7 @@ func (s *Supabase) handleMigrationsApply(ctx context.Context, req mcp.CallToolRe
 	}
 	root, treeBlob, err := sbMigrationsRootArg(rawPath)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return sbPathError(ctx, err), nil
 	}
 	only, err := stringArg(req, "file")
 	if err != nil {
@@ -305,6 +311,10 @@ func (s *Supabase) handleMigrationsApply(ctx context.Context, req mcp.CallToolRe
 			return mcp.NewToolResultError(fmt.Sprintf("dry_run must be a boolean, got %T", v)), nil
 		}
 		dryRun = b
+	}
+	if dryRun {
+		// A dry run lists what would be applied and touches nothing.
+		telemetry.SetAccess(ctx, AccessRead)
 	}
 	local, _, err := sbLocalMigrations(root)
 	if err != nil {

@@ -12,6 +12,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 const ideogramMaxBody = 512 * 1024 // 512 KB
@@ -73,7 +74,7 @@ func NewIdeogram(conn config.Connection, dialer Dialer) (*Ideogram, error) {
 
 	return &Ideogram{
 		client: &http.Client{
-			Transport: transport,
+			Transport: telemetry.Transport(transport),
 			Timeout:   60 * time.Second,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 10 {
@@ -122,10 +123,12 @@ func (i *Ideogram) Tools() []ToolDef {
 				mcp.WithString("path", mcp.Required(), mcp.Description("Path to append to the base URL")),
 			),
 			Handler: i.handleGet,
+			Access:  AccessRead,
 		},
 		{
 			Tool:    mcp.NewTool("post", postOpts...),
 			Handler: i.handlePost,
+			Access:  AccessWrite,
 		},
 	}
 }

@@ -24,6 +24,7 @@ import (
 
 	"github.com/smnhffmnn/mux/internal/blob"
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // Write handlers. All of them are absent on read-only connections (see
@@ -64,7 +65,7 @@ func (y *YouTrackREST) handleCreateIssue(ctx context.Context, req mcp.CallToolRe
 	}
 	for _, name := range sortedKeys(fields) {
 		if y.isProtected(shortName, name) {
-			return mcp.NewToolResultError(ytProtectedError(shortName, name).Error()), nil
+			return telemetry.Refuse(ctx, telemetry.RefusedProtected, ytProtectedError(shortName, name).Error()), nil
 		}
 	}
 	body := map[string]any{
@@ -132,11 +133,11 @@ func (y *YouTrackREST) handleUpdateIssue(ctx context.Context, req mcp.CallToolRe
 	}
 	for _, name := range sortedKeys(fields) {
 		if y.isProtected(shortName, name) {
-			return mcp.NewToolResultError(ytProtectedError(shortName, name).Error()), nil
+			return telemetry.Refuse(ctx, telemetry.RefusedProtected, ytProtectedError(shortName, name).Error()), nil
 		}
 		if y.isSetOnce(shortName, name) {
 			if cur, ok := currentByName[strings.ToLower(name)]; ok && !cur.empty() {
-				return mcp.NewToolResultError(ytSetOnceError(shortName, name, current.IDReadable).Error()), nil
+				return telemetry.Refuse(ctx, telemetry.RefusedProtected, ytSetOnceError(shortName, name, current.IDReadable).Error()), nil
 			}
 		}
 	}
@@ -376,8 +377,9 @@ type ytUploadFile struct {
 
 // ytOpenUploadFiles validates the paths of an attach call the way parseUpload
 // does for single uploads: absolute, existing, regular, readable — all before
-// the first byte goes out.
-func ytOpenUploadFiles(paths []string) ([]ytUploadFile, error) {
+// the first byte goes out. A path in mux's own state directory is refused
+// (and the call marked as refused): mux uploads nothing from there.
+func ytOpenUploadFiles(ctx context.Context, paths []string) ([]ytUploadFile, error) {
 	if len(paths) == 0 {
 		return nil, errors.New("file_paths is required (one or more blob:<id> references or absolute paths)")
 	}
@@ -392,6 +394,11 @@ func ytOpenUploadFiles(paths []string) ([]ytUploadFile, error) {
 			clean = filepath.Clean(config.ExpandHome(p))
 			if !filepath.IsAbs(clean) {
 				return nil, fmt.Errorf("file_paths: %q must be an absolute path", p)
+			}
+			if insideOwnFiles(clean) {
+				err := errOwnFiles("file_paths", clean)
+				telemetry.MarkRefused(ctx, telemetry.RefusedPath, err.Error())
+				return nil, err
 			}
 		}
 		fi, err := os.Stat(clean)
@@ -490,7 +497,7 @@ func (y *YouTrackREST) handleAttach(ctx context.Context, req mcp.CallToolRequest
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	files, err := ytOpenUploadFiles(paths)
+	files, err := ytOpenUploadFiles(ctx, paths)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -848,6 +855,10 @@ func (y *YouTrackREST) handleRunCommand(ctx context.Context, req mcp.CallToolReq
 	if strings.TrimSpace(command) == "" || len(issues) == 0 {
 		return mcp.NewToolResultError("issues (one or more readable IDs) and command are required"), nil
 	}
+	if req.GetBool("dry_run", false) {
+		// A dry run has YouTrack parse the command and applies nothing.
+		telemetry.SetAccess(ctx, AccessRead)
+	}
 	targets, err := y.commandTargets(ctx, issues)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -860,7 +871,7 @@ func (y *YouTrackREST) handleRunCommand(ctx context.Context, req mcp.CallToolReq
 	}
 	// Cheap pre-check on the text as typed.
 	if err := y.guardCommandText(targets, command, names); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return telemetry.Refuse(ctx, telemetry.RefusedProtected, err.Error()), nil
 	}
 	issueRefs := make([]map[string]string, 0, len(issues))
 	for _, id := range issues {
@@ -909,7 +920,7 @@ func (y *YouTrackREST) handleRunCommand(ctx context.Context, req mcp.CallToolReq
 		return mcp.NewToolResultError(fmt.Sprintf("YouTrack parsed no command from %q — nothing applied", command)), nil
 	}
 	if guardErr != nil {
-		return mcp.NewToolResultError(guardErr.Error()), nil
+		return telemetry.Refuse(ctx, telemetry.RefusedProtected, guardErr.Error()), nil
 	}
 	body := map[string]any{"query": command, "issues": issueRefs}
 	if comment := req.GetString("comment", ""); comment != "" {
@@ -1001,15 +1012,26 @@ func (y *YouTrackREST) adminURL(raw string) (string, error) {
 	return full.String(), nil
 }
 
+// ytAdminPathRefused is the result for a path adminURL did not take. The
+// pass-through is confined to plain paths under the two administration roots
+// of the instance, without the issue subtree, so a path outside that is
+// refused by rule; a call without a path is merely missing an argument.
+func ytAdminPathRefused(ctx context.Context, raw string, err error) *mcp.CallToolResult {
+	if strings.TrimSpace(raw) == "" {
+		return mcp.NewToolResultError(err.Error())
+	}
+	return telemetry.Refuse(ctx, telemetry.RefusedPolicy, err.Error())
+}
+
 func (y *YouTrackREST) handleAdminGet(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	path, _ := req.RequireString("path")
 	u, err := y.adminURL(path)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return ytAdminPathRefused(ctx, path, err), nil
 	}
 	outputFile := req.GetString("output_file", "")
 	if outputFile != "" {
-		if _, err := validateOutputFile(outputFile); err != nil {
+		if _, err := validateOutputFile(ctx, outputFile); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 	}
@@ -1040,7 +1062,7 @@ func (y *YouTrackREST) handleAdminRequest(ctx context.Context, req mcp.CallToolR
 	path, _ := req.RequireString("path")
 	u, err := y.adminURL(path)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return ytAdminPathRefused(ctx, path, err), nil
 	}
 	body, err := stringArg(req, "body")
 	if err != nil {

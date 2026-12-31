@@ -26,6 +26,7 @@ func (mg *MicrosoftGraph) sharePointTools() []ToolDef {
 				mcp.WithString("query", mcp.Description("Search query (default: * = all sites)")),
 			),
 			Handler: mg.handleSPListSites,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("sp_get_site",
@@ -33,6 +34,7 @@ func (mg *MicrosoftGraph) sharePointTools() []ToolDef {
 				mcp.WithString("site_id", mcp.Required(), mcp.Description("Site ID (e.g. contoso.sharepoint.com,guid,guid)")),
 			),
 			Handler: mg.handleSPGetSite,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("sp_list_drives",
@@ -40,6 +42,7 @@ func (mg *MicrosoftGraph) sharePointTools() []ToolDef {
 				mcp.WithString("site_id", mcp.Required(), mcp.Description("Site ID")),
 			),
 			Handler: mg.handleSPListDrives,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("sp_list_items",
@@ -51,6 +54,7 @@ func (mg *MicrosoftGraph) sharePointTools() []ToolDef {
 				mcp.WithString("page_token", mcp.Description("Pagination: full nextLink URL from previous response")),
 			),
 			Handler: mg.handleSPListItems,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("sp_get_item_versions",
@@ -59,6 +63,7 @@ func (mg *MicrosoftGraph) sharePointTools() []ToolDef {
 				mcp.WithString("item_id", mcp.Required(), mcp.Description("Item ID")),
 			),
 			Handler: mg.handleSPGetItemVersions,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("sp_storage_report",
@@ -66,6 +71,7 @@ func (mg *MicrosoftGraph) sharePointTools() []ToolDef {
 				mcp.WithString("period", mcp.Description("D7, D30, D90, D180 (default: D7)")),
 			),
 			Handler: mg.handleSPStorageReport,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("sp_search",
@@ -75,6 +81,7 @@ func (mg *MicrosoftGraph) sharePointTools() []ToolDef {
 				mcp.WithNumber("top", mcp.Description("Max results (default 200, max 200)")),
 			),
 			Handler: mg.handleSPSearch,
+			Access:  AccessRead,
 		},
 	}
 }

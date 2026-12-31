@@ -4,9 +4,9 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -14,8 +14,10 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
 	"github.com/smnhffmnn/mux/internal/provisioning"
 	"github.com/smnhffmnn/mux/internal/proxy"
+	"github.com/smnhffmnn/mux/internal/redact"
 	"github.com/smnhffmnn/mux/internal/tools"
 	"github.com/smnhffmnn/mux/internal/tunnel"
 	"github.com/smnhffmnn/mux/internal/wireguard"
@@ -23,6 +25,14 @@ import (
 
 var version = "dev"
 var buildTime = ""
+
+// Loggers of package main: the process itself, the ssh tunnels it holds, and
+// what it does when the vault opens.
+var (
+	logger       = logging.For("mux")
+	sshTunnelLog = logging.For("ssh-tunnel")
+	vaultLog     = logging.For("vault")
+)
 
 // tunnelManager wraps WireGuard and SSH tunnels behind a common Dialer interface.
 type tunnelManager struct {
@@ -52,7 +62,7 @@ func (tm *tunnelManager) StartSSH(tunnels []config.TunnelConfig) map[string]erro
 		tm.mu.Lock()
 		tm.ssh[cfg.Name] = t
 		tm.mu.Unlock()
-		log.Printf("[ssh] Tunnel %q started (%s@%s:%d)", cfg.Name, cfg.User, cfg.Host, cfg.Port)
+		sshTunnelLog.Info("tunnel started", "tunnel", cfg.Name, "user", cfg.User, "host", cfg.Host, "port", cfg.Port)
 	}
 	return errs
 }
@@ -119,7 +129,7 @@ func (tm *tunnelManager) Close() {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	for name, t := range tm.ssh {
-		log.Printf("[ssh] Closing tunnel %q", name)
+		sshTunnelLog.Info("closing tunnel", "tunnel", name)
 		t.Close()
 	}
 }
@@ -140,18 +150,26 @@ func registerConnections(s *server.MCPServer, cfg *config.Config, tm *tunnelMana
 		if conn.Tunnel != "" {
 			dialer = tm.Get(conn.Tunnel)
 			if dialer == nil {
-				log.Printf("[mux] Skipping %q: tunnel %q not available", conn.Name, conn.Tunnel)
+				logConnectionSkipped(conn, fmt.Errorf("tunnel %q not available", conn.Tunnel))
 				continue
 			}
 		}
 
 		names, closer, err := tools.RegisterConnection(s, conn, dialer)
 		if err != nil {
-			log.Printf("[mux] Warning: %s not available: %v", conn.Name, err)
+			logConnectionSkipped(conn, err)
 			continue
 		}
 		book.record(conn.Name, names, closer)
 	}
+}
+
+// logConnectionSkipped reports a connection that is configured and could not
+// be registered: its tools are missing until the cause is gone. Every path
+// that registers connections — startup, the retry after a vault unlock, a
+// reload — reports it the same way, so one filter finds them all.
+func logConnectionSkipped(conn config.Connection, err error) {
+	logger.Error("connection not registered", "connection", conn.Name, "type", conn.Type, logging.Err(err))
 }
 
 // proxyTunnelClient returns an HTTP client whose connections are dialed through
@@ -180,12 +198,13 @@ func proxyTunnelClient(dialer tools.Dialer) *http.Client {
 // that mounts or probes an OAuth proxy — startup registration, vault-unlock
 // retry, hot-reload, post-authorization mounting, the test button — must go
 // through this builder so the transport construction cannot drift apart.
-func oauthProxyMount(name, url string, port int, tokenStore *config.KeychainTokenStore) proxy.Mount {
+func oauthProxyMount(conn config.Connection, port int, tokenStore *config.KeychainTokenStore) proxy.Mount {
 	adapter := proxy.NewKeychainTokenAdapter(tokenStore)
-	clientID, clientSecret := config.LoadOAuthClientID(name)
+	clientID, clientSecret := config.LoadOAuthClientID(conn.Name)
 	return proxy.Mount{
-		Name:       name,
-		URL:        url,
+		Name:       conn.Name,
+		Type:       conn.Type,
+		URL:        conn.URL,
 		TokenStore: tokenStore,
 		OAuth: &transport.OAuthConfig{
 			ClientID:     clientID,
@@ -230,6 +249,7 @@ func newProxyTokenMount(conn config.Connection, token string, tm *tunnelManager)
 	}
 	m := proxy.Mount{
 		Name:    conn.Name,
+		Type:    conn.Type,
 		URL:     conn.URL,
 		Headers: conn.Headers,
 	}
@@ -262,7 +282,7 @@ func registerProxies(ctx context.Context, s *server.MCPServer, cfg *config.Confi
 		if conn.OAuth {
 			tokenStore := config.NewKeychainTokenStore(conn.Name)
 			if tokenStore.HasToken() {
-				mounts = append(mounts, oauthProxyMount(conn.Name, conn.URL, cfg.Server.Port, tokenStore))
+				mounts = append(mounts, oauthProxyMount(conn, cfg.Server.Port, tokenStore))
 			}
 			continue
 		}
@@ -271,7 +291,7 @@ func registerProxies(ctx context.Context, s *server.MCPServer, cfg *config.Confi
 		// connection's tunnel when set (fail-closed if it's unavailable).
 		m, err := newProxyTokenMount(conn, conn.Token, tm)
 		if err != nil {
-			log.Printf("[mux] Skipping proxy %q: %v", conn.Name, err)
+			logConnectionSkipped(conn, err)
 			continue
 		}
 		mounts = append(mounts, m)
@@ -280,7 +300,7 @@ func registerProxies(ctx context.Context, s *server.MCPServer, cfg *config.Confi
 	for _, m := range mounts {
 		names, err := proxy.RegisterMount(ctx, s, m)
 		if err != nil {
-			log.Printf("[proxy] skipping %s: %v", m.Name, err)
+			logConnectionSkipped(config.Connection{Name: m.Name, Type: m.Type}, err)
 			continue
 		}
 		book.record(m.Name, names, nil)
@@ -296,13 +316,13 @@ var retryMu sync.Mutex
 func retryAfterVaultUnlock(ctx context.Context, s *server.MCPServer, cfg *config.Config, tm *tunnelManager, book *toolBook) {
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("[vault] Retry panicked: %v", r)
+			vaultLog.Error("retry after unlock panicked", "panic", redact.Text(fmt.Sprint(r), 300), "stack", string(debug.Stack()))
 		}
 	}()
 
 	// Prevent concurrent retries (e.g. rapid lock/unlock cycles)
 	if !retryMu.TryLock() {
-		log.Printf("[vault] Retry already in progress, skipping")
+		vaultLog.Debug("retry after unlock already in progress")
 		return
 	}
 	defer retryMu.Unlock()
@@ -332,16 +352,16 @@ func retryAfterVaultUnlock(ctx context.Context, s *server.MCPServer, cfg *config
 		if label == "" {
 			label = "default"
 		}
-		log.Printf("[vault] Retry: fetching provisioning %q from %s", label, p.Endpoint)
+		vaultLog.Info("fetching provisioning after unlock", "provisioning", label, "endpoint", redact.RawURL(p.Endpoint))
 		provCtx, provCancel := context.WithTimeout(ctx, 20*time.Second)
 		provResp, provErr := provisioning.Fetch(provCtx, p.Endpoint, token, config.InstanceIdentity())
 		provCancel()
 		if provErr != nil {
-			log.Printf("[vault] Retry: provisioning %q failed: %v", label, provErr)
+			vaultLog.Error("provisioning failed after unlock", "provisioning", label, logging.Err(provErr))
 			continue
 		}
 		cfg.SetProvisioned(p.Name, provResp.Tunnels, provResp.Connections)
-		log.Printf("[vault] Retry: provisioned %q: %d tunnels, %d connections", label, len(provResp.Tunnels), len(provResp.Connections))
+		vaultLog.Info("provisioned after unlock", "provisioning", label, "tunnels", len(provResp.Tunnels), "connections", len(provResp.Connections))
 	}
 
 	count := 0
@@ -362,7 +382,7 @@ func retryAfterVaultUnlock(ctx context.Context, s *server.MCPServer, cfg *config
 			if !tokenStore.HasToken() {
 				continue
 			}
-			mount = oauthProxyMount(conn.Name, conn.URL, cfg.Server.Port, tokenStore)
+			mount = oauthProxyMount(conn, cfg.Server.Port, tokenStore)
 		} else {
 			// Resolve token from vault without mutating the shared config
 			token, _ := config.GetSecret(conn.Name + "-token")
@@ -374,7 +394,7 @@ func retryAfterVaultUnlock(ctx context.Context, s *server.MCPServer, cfg *config
 			m, err := newProxyTokenMount(conn, token, tm)
 			if err != nil {
 				// A tunnel may still come up — a later unlock/retry sees it.
-				log.Printf("[vault] Retry: skipping proxy %q: %v", conn.Name, err)
+				logConnectionSkipped(conn, err)
 				continue
 			}
 			mount = m
@@ -382,10 +402,10 @@ func retryAfterVaultUnlock(ctx context.Context, s *server.MCPServer, cfg *config
 
 		mountCtx, mountCancel := context.WithTimeout(ctx, 30*time.Second)
 		if names, err := proxy.RegisterMount(mountCtx, s, mount); err != nil {
-			log.Printf("[vault] Retry: proxy %s failed: %v", conn.Name, err)
+			logConnectionSkipped(conn, err)
 		} else {
 			book.record(conn.Name, names, nil)
-			log.Printf("[vault] Retry: proxy %s connected", conn.Name)
+			vaultLog.Debug("proxy connected after unlock", "connection", conn.Name)
 			count++
 		}
 		mountCancel()
@@ -433,16 +453,16 @@ func retryAfterVaultUnlock(ctx context.Context, s *server.MCPServer, cfg *config
 			}
 		}
 		if names, closer, err := tools.RegisterConnection(s, conn, dialer); err != nil {
-			log.Printf("[vault] Retry: %s failed: %v", conn.Name, err)
+			logConnectionSkipped(conn, err)
 		} else {
 			book.record(conn.Name, names, closer)
-			log.Printf("[vault] Retry: %s connected", conn.Name)
+			vaultLog.Debug("connection registered after unlock", "connection", conn.Name)
 			count++
 		}
 	}
 
 	if count > 0 {
-		log.Printf("[vault] Registered %d connections after unlock", count)
+		vaultLog.Info("connections registered after unlock", "count", count)
 	}
 }
 
@@ -475,14 +495,14 @@ func (r *simpleReloader) ReloadConnection(conn config.Connection) {
 	if conn.Tunnel != "" {
 		dialer = r.tm.Get(conn.Tunnel)
 		if dialer == nil {
-			log.Printf("[mux] Skipping %q: tunnel %q not available", conn.Name, conn.Tunnel)
+			logConnectionSkipped(conn, fmt.Errorf("tunnel %q not available", conn.Tunnel))
 			return
 		}
 	}
 
 	names, closer, err := tools.RegisterConnection(r.mcpServer, conn, dialer)
 	if err != nil {
-		log.Printf("[mux] Warning: %s not available: %v", conn.Name, err)
+		logConnectionSkipped(conn, err)
 		return
 	}
 	r.book.record(conn.Name, names, closer)
@@ -503,13 +523,13 @@ func (r *simpleReloader) registerProxy(conn config.Connection) {
 		if !tokenStore.HasToken() {
 			return
 		}
-		mount = oauthProxyMount(conn.Name, conn.URL, r.cfg.Server.Port, tokenStore)
+		mount = oauthProxyMount(conn, r.cfg.Server.Port, tokenStore)
 	} else {
 		// Token, custom-header, and/or no-auth mount — routed through the
 		// connection's tunnel when set (fail-closed if it's unavailable).
 		m, err := newProxyTokenMount(conn, conn.Token, r.tm)
 		if err != nil {
-			log.Printf("[mux] Skipping proxy %q: %v", conn.Name, err)
+			logConnectionSkipped(conn, err)
 			return
 		}
 		mount = m
@@ -518,7 +538,7 @@ func (r *simpleReloader) registerProxy(conn config.Connection) {
 	defer cancel()
 	names, err := proxy.RegisterMount(ctx, r.mcpServer, mount)
 	if err != nil {
-		log.Printf("[mux] Warning: proxy %s not available: %v", conn.Name, err)
+		logConnectionSkipped(conn, err)
 		return
 	}
 	r.book.record(conn.Name, names, nil)

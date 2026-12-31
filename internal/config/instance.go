@@ -4,12 +4,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"log"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
+
+	"github.com/smnhffmnn/mux/internal/logging"
 )
 
 // Instance identifies one mux installation towards a provisioning server.
@@ -84,8 +85,8 @@ func loadInstance(dir string) Instance {
 	if env := strings.TrimSpace(os.Getenv(InstanceIDEnv)); env != "" {
 		id := strings.ToLower(env)
 		if !ValidInstanceID(id) {
-			log.Printf("[instance] %s=%q is not a valid instance id (lowercase alphanumeric segments joined by - or _, at most %d chars) — provisioning without identity",
-				InstanceIDEnv, env, instanceIDMaxLen)
+			logger.Warn("instance id from the environment is not valid (lowercase alphanumeric segments joined by - or _), provisioning without identity",
+				"variable", InstanceIDEnv, "value", env, "max_length", instanceIDMaxLen)
 			return Instance{Hostname: host}
 		}
 		return Instance{ID: id, Hostname: host}
@@ -97,31 +98,31 @@ func loadInstance(dir string) Instance {
 	case err == nil && strings.TrimSpace(string(data)) != "":
 		id := strings.ToLower(strings.TrimSpace(string(data)))
 		if !ValidInstanceID(id) {
-			log.Printf("[instance] %s holds %q, not a valid instance id — provisioning without identity (fix or delete the file)", path, id)
+			logger.Warn("instance file does not hold a valid instance id, provisioning without identity, fix or delete the file", "path", path, "value", id)
 			return Instance{Hostname: host}
 		}
 		return Instance{ID: id, Hostname: host}
 	case err != nil && !errors.Is(err, os.ErrNotExist):
-		log.Printf("[instance] cannot read %s: %v — provisioning without identity", path, err)
+		logger.Warn("cannot read the instance file, provisioning without identity", "path", path, logging.Err(err))
 		return Instance{Hostname: host}
 	}
 	// Missing — or empty, which carries no identity worth protecting (an
 	// interrupted first write): create one.
 
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		log.Printf("[instance] cannot create %s: %v — provisioning without identity", dir, err)
+		logger.Warn("cannot create the config directory, provisioning without identity", "path", dir, logging.Err(err))
 		return Instance{Hostname: host}
 	}
 	id, err := persistInstanceID(path, newInstanceID(host))
 	if err != nil {
-		log.Printf("[instance] cannot write %s: %v — provisioning without identity", path, err)
+		logger.Warn("cannot write the instance file, provisioning without identity", "path", path, logging.Err(err))
 		return Instance{Hostname: host}
 	}
 	if !ValidInstanceID(id) {
-		log.Printf("[instance] %s holds %q, not a valid instance id — provisioning without identity (fix or delete the file)", path, id)
+		logger.Warn("instance file does not hold a valid instance id, provisioning without identity, fix or delete the file", "path", path, "value", id)
 		return Instance{Hostname: host}
 	}
-	log.Printf("[instance] using instance id %q (%s)", id, path)
+	logger.Info("using instance id", "instance_id", id, "path", path)
 	return Instance{ID: id, Hostname: host}
 }
 

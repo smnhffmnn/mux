@@ -20,6 +20,7 @@ import (
 
 	"github.com/smnhffmnn/mux/internal/blob"
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 const geminiMaxBody = 10 * 1024 * 1024      // 10 MB (base64 images are large)
@@ -75,7 +76,7 @@ func NewGemini(conn config.Connection, dialer Dialer) (*Gemini, error) {
 
 	return &Gemini{
 		client: &http.Client{
-			Transport: transport,
+			Transport: telemetry.Transport(transport),
 			Timeout:   120 * time.Second,
 		},
 		baseURL: baseURL,
@@ -95,6 +96,7 @@ func (g *Gemini) Tools() []ToolDef {
 				),
 			),
 			Handler: g.handleListModels,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("generate",
@@ -128,6 +130,7 @@ func (g *Gemini) Tools() []ToolDef {
 				),
 			),
 			Handler: g.handleGenerate,
+			Access:  AccessWrite,
 		},
 	}
 }
@@ -152,7 +155,7 @@ func (g *Gemini) handleListModels(ctx context.Context, _ mcp.CallToolRequest) (*
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return mcp.NewToolResultError(fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(body))), nil
+		return mcp.NewToolResultError(fmt.Sprintf("Gemini API error (HTTP %d)\n%s", resp.StatusCode, string(body))), nil
 	}
 
 	// Parse and return compact summary
@@ -220,10 +223,15 @@ func (g *Gemini) handleGenerate(ctx context.Context, req mcp.CallToolRequest) (*
 		if !filepath.IsAbs(outputDir) {
 			return mcp.NewToolResultError(fmt.Sprintf("output_dir must be an absolute path: %s", outputDir)), nil
 		}
+		// The images land below the directory, so it is a file in it that
+		// must not lie in mux's own state.
+		if insideOwnFiles(filepath.Join(outputDir, "image")) {
+			return telemetry.Refuse(ctx, telemetry.RefusedPath, errOwnFiles("output_dir", outputDir).Error()), nil
+		}
 	}
 
 	// Build request body
-	reqBody, err := g.buildGenerateRequest(req, prompt)
+	reqBody, err := g.buildGenerateRequest(ctx, req, prompt)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("build request: %v", err)), nil
 	}
@@ -254,14 +262,16 @@ func (g *Gemini) handleGenerate(ctx context.Context, req mcp.CallToolRequest) (*
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return mcp.NewToolResultError(fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(body))), nil
+		return mcp.NewToolResultError(fmt.Sprintf("Gemini API error (HTTP %d)\n%s", resp.StatusCode, string(body))), nil
 	}
 
-	return g.parseGenerateResponse(body, outputDir)
+	return g.parseGenerateResponse(ctx, body, outputDir)
 }
 
-// buildGenerateRequest constructs the Gemini API request body.
-func (g *Gemini) buildGenerateRequest(req mcp.CallToolRequest, prompt string) (map[string]any, error) {
+// buildGenerateRequest constructs the Gemini API request body. ctx is the
+// call's: an image path mux does not let tools read is recorded as a refusal
+// of the call.
+func (g *Gemini) buildGenerateRequest(ctx context.Context, req mcp.CallToolRequest, prompt string) (map[string]any, error) {
 	// Build content parts
 	var parts []map[string]any
 	parts = append(parts, map[string]any{"text": prompt})
@@ -280,7 +290,13 @@ func (g *Gemini) buildGenerateRequest(req mcp.CallToolRequest, prompt string) (m
 				return nil, err
 			}
 			if blobInfo == nil {
-				src = config.ExpandHome(imgPath)
+				// The path that is checked is the path that is opened.
+				src = filepath.Clean(config.ExpandHome(imgPath))
+				if insideOwnFiles(src) {
+					err := errOwnFiles("images", src)
+					telemetry.MarkRefused(ctx, telemetry.RefusedPath, err.Error())
+					return nil, err
+				}
 			}
 
 			// Check file size before reading
@@ -358,7 +374,7 @@ func (g *Gemini) buildGenerateRequest(req mcp.CallToolRequest, prompt string) (m
 // Text parts are returned inline; images are decoded from base64 and stored as
 // blobs (and shown inline up to blobInlineImageMax), or written under
 // outputDir when the caller named one.
-func (g *Gemini) parseGenerateResponse(body []byte, outputDir string) (*mcp.CallToolResult, error) {
+func (g *Gemini) parseGenerateResponse(ctx context.Context, body []byte, outputDir string) (*mcp.CallToolResult, error) {
 	var resp struct {
 		Candidates []struct {
 			Content struct {
@@ -425,7 +441,7 @@ func (g *Gemini) parseGenerateResponse(body []byte, outputDir string) (*mcp.Call
 			}
 			if err := json.Unmarshal(rawPart, &dataPart); err == nil && dataPart.InlineData.Data != "" {
 				if outputDir != "" {
-					path, err := g.saveImage(dataPart.InlineData.Data, dataPart.InlineData.MimeType, outputDir, filePrefix, imageIdx)
+					path, err := g.saveImage(ctx, dataPart.InlineData.Data, dataPart.InlineData.MimeType, outputDir, filePrefix, imageIdx)
 					if err != nil {
 						textParts = append(textParts, fmt.Sprintf("[image %d decode error: %v]", imageIdx, err))
 					} else {
@@ -434,7 +450,7 @@ func (g *Gemini) parseGenerateResponse(body []byte, outputDir string) (*mcp.Call
 				} else if blobStore == nil {
 					// A stdio instance without a store: the agent shares the
 					// disk, so the output directory serves as before.
-					path, err := g.saveImage(dataPart.InlineData.Data, dataPart.InlineData.MimeType, defaultOutputDir(), filePrefix, imageIdx)
+					path, err := g.saveImage(ctx, dataPart.InlineData.Data, dataPart.InlineData.MimeType, defaultOutputDir(), filePrefix, imageIdx)
 					if err != nil {
 						textParts = append(textParts, fmt.Sprintf("[image %d decode error: %v]", imageIdx, err))
 					} else {
@@ -501,7 +517,7 @@ func (g *Gemini) storeImage(b64Data, mimeType, filePrefix string, idx int) (stri
 }
 
 // saveImage decodes base64 image data and writes it to a file.
-func (g *Gemini) saveImage(b64Data, mimeType, outputDir, filePrefix string, idx int) (string, error) {
+func (g *Gemini) saveImage(ctx context.Context, b64Data, mimeType, outputDir, filePrefix string, idx int) (string, error) {
 	data, err := base64.StdEncoding.DecodeString(b64Data)
 	if err != nil {
 		return "", fmt.Errorf("base64 decode: %w", err)
@@ -518,6 +534,7 @@ func (g *Gemini) saveImage(b64Data, mimeType, outputDir, filePrefix string, idx 
 	if err := os.WriteFile(path, data, 0644); err != nil {
 		return "", fmt.Errorf("write file: %w", err)
 	}
+	recordFileWritten(ctx, path, int64(len(data)))
 
 	return path, nil
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 const youtrackAgileMaxBody = 4 * 1024 * 1024 // 4 MB
@@ -55,7 +56,7 @@ func NewYouTrackAgile(conn config.Connection, dialer Dialer) (*YouTrackAgile, er
 
 	return &YouTrackAgile{
 		client: &http.Client{
-			Transport: transport,
+			Transport: telemetry.Transport(transport),
 			Timeout:   30 * time.Second,
 		},
 		baseURL:      strings.TrimRight(conn.URL, "/"),
@@ -80,6 +81,7 @@ func (y *YouTrackAgile) Tools() []ToolDef {
 				mcp.WithDescription(currentDesc),
 			),
 			Handler: y.handleGetCurrentSprint,
+			Access:  AccessRead,
 		},
 		{
 			Tool: mcp.NewTool("list_sprints",
@@ -87,6 +89,7 @@ func (y *YouTrackAgile) Tools() []ToolDef {
 				mcp.WithNumber("top", mcp.Description("Maximum number of sprints to return (default: 50)")),
 			),
 			Handler: y.handleListSprints,
+			Access:  AccessRead,
 		},
 	}
 }

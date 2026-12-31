@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"os"
 	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/smnhffmnn/mux/internal/logging"
 )
 
 const (
@@ -101,7 +102,7 @@ func (cs *CredentialSocket) Listen() error {
 		return fmt.Errorf("credential socket chmod: %w", err)
 	}
 
-	log.Printf("[vault] Credential socket listening: %s (%d git hosts configured)", sockPath, len(cs.hosts))
+	logger.Info("credential socket listening", "path", sockPath, "git_hosts", len(cs.hosts))
 
 	for {
 		conn, err := ln.Accept()
@@ -110,7 +111,7 @@ func (cs *CredentialSocket) Listen() error {
 			case <-cs.closed:
 				return nil // clean shutdown
 			default:
-				log.Printf("[vault] Credential socket accept error: %v", err)
+				logger.Warn("credential socket accept failed", logging.Err(err))
 				continue
 			}
 		}
@@ -156,7 +157,7 @@ func (cs *CredentialSocket) handleConn(conn net.Conn) {
 	if err != nil {
 		// Log the full error server-side but return a generic message to the client.
 		// Vault errors may contain internal paths or crypto details.
-		log.Printf("[vault] Credential socket: secret %q: %v", gh.SecretKey, err)
+		logger.Warn("credential socket could not read secret", "key", gh.SecretKey, logging.Err(err))
 		cs.writeResponse(conn, credentialResponse{Error: "secret unavailable"})
 		return
 	}
@@ -169,6 +170,6 @@ func (cs *CredentialSocket) handleConn(conn net.Conn) {
 
 func (cs *CredentialSocket) writeResponse(conn net.Conn, resp credentialResponse) {
 	if err := json.NewEncoder(conn).Encode(resp); err != nil {
-		log.Printf("[vault] Credential socket write error: %v", err)
+		logger.Warn("credential socket write failed", logging.Err(err))
 	}
 }

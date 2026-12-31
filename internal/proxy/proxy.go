@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -17,7 +16,12 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
+	"github.com/smnhffmnn/mux/internal/redact"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
+
+var logger = logging.For("proxy")
 
 // TokenProvider holds an auth token that can be updated at runtime and knows how
 // to present it. Safe for concurrent use (lock-free reads via atomic.Value). The
@@ -97,7 +101,10 @@ func registerProvider(name string, tp *TokenProvider) {
 
 // Mount describes a remote MCP server to proxy through the gateway.
 type Mount struct {
-	Name    string
+	Name string
+	// Type is the connection type the mount was built from, for the record
+	// of its calls.
+	Type    string
 	URL     string
 	Headers map[string]string // extra static headers sent with every request
 	Token   *TokenProvider    // dynamic auth token (bearer by default, or a custom header)
@@ -231,23 +238,41 @@ func RegisterMount(ctx context.Context, s *server.MCPServer, m Mount) ([]string,
 		upstream := c
 		origName := originalName
 
+		// What the upstream says about its tool is all mux knows about it:
+		// its arguments are recorded by the general rules, its access by
+		// the annotation it sent.
+		telemetry.DeclareTool(prefixedName, telemetry.ToolInfo{
+			Connection: m.Name,
+			Type:       m.Type,
+			Access:     telemetry.AccessOfProxied(tool),
+		})
+		// mux forwards a call as a plain call. An upstream that announces
+		// support for running its tool as a task would have mcp-go route a
+		// call that asks for one past the server's middleware — and with
+		// that past the journal. What mux offers is what it does.
+		tool.Execution = nil
 		s.AddTool(tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			log.Printf("[tool] Call: %s → %s", prefixedName, m.URL)
-			// Forward the call to the upstream server
+			// The call is recorded by the server's middleware; here it
+			// gets the operation that says where it went.
+			ctx, op := telemetry.StartMCP(ctx, origName, m.URL)
 			upstreamReq := mcp.CallToolRequest{}
 			upstreamReq.Params.Name = origName
 			upstreamReq.Params.Arguments = req.GetArguments()
+			// The upstream is part of the trace when there is one to be
+			// part of.
+			upstreamReq.Params.Meta = telemetry.InjectMeta(ctx, nil)
 
 			result, err := upstream.CallTool(ctx, upstreamReq)
-			if err != nil {
-				log.Printf("[tool] Error: %s — %v", prefixedName, err)
+			if err == nil && result != nil && result.IsError {
+				op.Fail("tool_error", "upstream tool returned an error")
 			}
+			op.End(err)
 			return result, err
 		})
 		names = append(names, prefixedName)
 	}
 
-	log.Printf("[proxy] mounted %s: %d tools from %s", m.Name, len(names), m.URL)
+	logger.Info("proxy mounted", "connection", m.Name, "tools", len(names), "url", redact.RawURL(m.URL))
 	return names, nil
 }
 

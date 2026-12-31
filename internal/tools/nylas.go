@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"html"
 	"io"
-	"log"
 	"math"
 	"net"
 	"net/http"
@@ -25,6 +24,8 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/logging"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // The nylas connection type puts mailboxes behind the Nylas REST API v3 under
@@ -120,6 +121,8 @@ func NylasInstructions(conn config.Connection) string {
 	return strings.Join(parts, "\n")
 }
 
+var nylasLog = logging.For("nylas")
+
 // Nylas wraps mailboxes behind the Nylas API as MCP tools.
 type Nylas struct {
 	name      string
@@ -187,7 +190,7 @@ func NewNylas(conn config.Connection, dialer Dialer) (*Nylas, error) {
 		fromName:  strings.TrimSpace(conn.FromName),
 		allowSend: conn.SendEnabled(),
 		readOnly:  conn.ReadOnly,
-		client:    &http.Client{Transport: transport, Timeout: nylasRequestTimeout},
+		client:    &http.Client{Transport: telemetry.Transport(transport), Timeout: nylasRequestTimeout},
 		appMode:   config.NylasApplicationMode(conn),
 		grantID:   strings.TrimSpace(conn.GrantID),
 		email:     strings.ToLower(strings.TrimSpace(conn.User)),
@@ -676,13 +679,14 @@ func nylasMailboxInfoOf(g nylasGrant, full bool) nylasMailboxInfo {
 // application mode.
 const nylasMailboxArg = "Mailbox to act on: its address or grant id (list_mailboxes without mailbox lists them). Optional only while the application has exactly one valid grant."
 
-// mailTool builds a tool definition; in application mode every mail tool
-// takes the mailbox it acts on.
-func (n *Nylas) mailTool(name string, handler server.ToolHandlerFunc, opts ...mcp.ToolOption) ToolDef {
+// mailTool builds a tool definition with its access class (AccessRead or
+// AccessWrite); in application mode every mail tool takes the mailbox it acts
+// on.
+func (n *Nylas) mailTool(name, access string, handler server.ToolHandlerFunc, opts ...mcp.ToolOption) ToolDef {
 	if n.appMode {
 		opts = append(opts, mcp.WithString("mailbox", mcp.Description(nylasMailboxArg)))
 	}
-	return ToolDef{Tool: mcp.NewTool(name, opts...), Handler: handler}
+	return ToolDef{Tool: mcp.NewTool(name, opts...), Handler: handler, Access: access}
 }
 
 // Tools returns the MCP tools for this Nylas connection. The reading tools
@@ -696,43 +700,37 @@ func (n *Nylas) Tools() []ToolDef {
 		listMailboxesDesc = "Without mailbox: the mailboxes (grants) of the application — address, provider, grant status, id. With mailbox: that mailbox's folders (labels) with their message and unread counts."
 	}
 	tools := []ToolDef{
-		n.mailTool("list_conversations", n.handleListConversations,
+		n.mailTool("list_conversations", AccessRead, n.handleListConversations,
 			mcp.WithDescription("List conversations (Nylas threads) of a folder in Nylas' order (newest first; not guaranteed on Gmail), with this account's own replies included. Each conversation carries ball (\"me\": the other side wrote last, a reply is due; \"them\": this account wrote last) and lastFromMe. latestMessage.id is a message id unless latestMessage.isDraft is set. Returns {folder, conversations, nextPageToken}; pass nextPageToken as page_token to continue, an empty token is the last page."),
 			mcp.WithNumber("limit", mcp.Description("Max conversations per page (default: 20, max: 50)")),
 			mcp.WithString("page_token", mcp.Description("nextPageToken of the previous page")),
 			mcp.WithString("folder", mcp.Description("Folder name or id (default: the inbox); see list_mailboxes")),
 			mcp.WithBoolean("unread", mcp.Description("Only conversations with unread messages (default: all)")),
-			mcp.WithReadOnlyHintAnnotation(true),
 		),
-		n.mailTool("get_conversation", n.handleGetConversation,
+		n.mailTool("get_conversation", AccessRead, n.handleGetConversation,
 			mcp.WithDescription("Get all messages of a conversation across folders (Sent included) with full body text, oldest first. Each message has the id the reply, forward and attachment tools take as message_id."),
 			mcp.WithString("conversation_id", mcp.Required(), mcp.Description("Conversation ID (thread id)")),
-			mcp.WithReadOnlyHintAnnotation(true),
 		),
-		n.mailTool("search_messages", n.handleSearchMessages,
+		n.mailTool("search_messages", AccessRead, n.handleSearchMessages,
 			mcp.WithDescription("Search conversations. The query is plain text: on IMAP-backed accounts mux wraps it in IMAP SEARCH (TEXT \"…\") unless native is set; Gmail and Microsoft accounts take their own search syntax as is. Results are conversations as in list_conversations, with ball. Only with live=true (IMAP server search beyond Nylas' cache) the result is the matching messages grouped by thread, marked scope: \"matches\" and without ball."),
 			mcp.WithString("query", mcp.Required(), mcp.Description("Search text (or provider-native query with native=true)")),
 			mcp.WithNumber("limit", mcp.Description("Max conversations to return (default: 25)")),
 			mcp.WithString("folder", mcp.Description("Folder name or id to search in (default: the inbox when live is set, else all folders)")),
 			mcp.WithBoolean("live", mcp.Description("IMAP-backed accounts: ask the IMAP server directly instead of Nylas' 90-day cache (slow, one folder at a time; default: false)")),
 			mcp.WithBoolean("native", mcp.Description("Pass query to the provider verbatim (IMAP SEARCH, Gmail or Microsoft syntax) instead of plain-text matching (default: false)")),
-			mcp.WithReadOnlyHintAnnotation(true),
 		),
-		n.mailTool("list_mailboxes", n.handleListMailboxes,
+		n.mailTool("list_mailboxes", AccessRead, n.handleListMailboxes,
 			mcp.WithDescription(listMailboxesDesc),
-			mcp.WithReadOnlyHintAnnotation(true),
 		),
-		n.mailTool("list_attachments", n.handleListAttachments,
+		n.mailTool("list_attachments", AccessRead, n.handleListAttachments,
 			mcp.WithDescription("List the attachments of a message: id, file name, content type, size, inline flag."),
 			mcp.WithString("message_id", mcp.Required(), mcp.Description("Message ID (from get_conversation or latestMessage.id)")),
-			mcp.WithReadOnlyHintAnnotation(true),
 		),
-		n.mailTool("get_attachment", n.handleGetAttachment,
+		n.mailTool("get_attachment", AccessRead, n.handleGetAttachment,
 			mcp.WithDescription("Download an attachment. With output_file the content is written to that path (absolute, must not exist); without it, attachments up to 1 MiB are returned base64-encoded (contentBytes)."),
 			mcp.WithString("message_id", mcp.Required(), mcp.Description("Message ID")),
 			mcp.WithString("attachment_id", mcp.Required(), mcp.Description("Attachment ID from list_attachments or get_conversation")),
 			mcp.WithString("output_file", mcp.Description("Absolute path to save the attachment to instead of returning it inline")),
-			mcp.WithReadOnlyHintAnnotation(true),
 		),
 	}
 	if n.appMode {
@@ -742,29 +740,29 @@ func (n *Nylas) Tools() []ToolDef {
 		return tools
 	}
 	tools = append(tools,
-		n.mailTool("archive_conversation", n.handleArchiveConversation,
+		n.mailTool("archive_conversation", AccessWrite, n.handleArchiveConversation,
 			mcp.WithDescription("Archive a conversation: move its inbox messages to the Archive folder (Gmail: remove the INBOX label; other providers without an Archive folder: move to Trash — the result names the folder)."),
 			mcp.WithString("conversation_id", mcp.Required(), mcp.Description("Conversation ID")),
 		),
-		n.mailTool("delete_conversation", n.handleDeleteConversation,
+		n.mailTool("delete_conversation", AccessWrite, n.handleDeleteConversation,
 			mcp.WithDescription("Delete a conversation: move its inbox messages to Trash (not permanent)."),
 			mcp.WithString("conversation_id", mcp.Required(), mcp.Description("Conversation ID")),
 		),
-		n.mailTool("move_conversation", n.handleMoveConversation,
+		n.mailTool("move_conversation", AccessWrite, n.handleMoveConversation,
 			mcp.WithDescription("Move the messages of a conversation from one folder to another (default source: the inbox; on Gmail the source label is swapped for the target label, other labels stay). Use it to file mail or to bring it back from Trash."),
 			mcp.WithString("conversation_id", mcp.Required(), mcp.Description("Conversation ID")),
 			mcp.WithString("folder", mcp.Required(), mcp.Description("Target folder name or id")),
 			mcp.WithString("source_folder", mcp.Description("Folder to move from, name or id (default: the inbox)")),
 			mcp.WithBoolean("create", mcp.Description("Create the target folder when it does not exist (default: false)")),
 		),
-		n.mailTool("create_reply_draft", n.handleCreateReplyDraft,
+		n.mailTool("create_reply_draft", AccessWrite, n.handleCreateReplyDraft,
 			mcp.WithDescription("Create a reply draft to a message of a conversation (default: the latest). Saved to Drafts, does NOT send. The reply goes to the message's Reply-To (its sender when it has none) and is threaded on it. Returns draft_id."),
 			mcp.WithString("conversation_id", mcp.Required(), mcp.Description("Conversation ID")),
 			mcp.WithString("body", mcp.Required(), mcp.Description("Reply text (plain text)")),
 			mcp.WithBoolean("reply_all", mcp.Description("Also address everyone else on the message's To and Cc, except this account (default: false)")),
 			mcp.WithString("message_id", mcp.Description(nylasMessageIDDescription+" (default: the latest message of the conversation)")),
 		),
-		n.mailTool("create_forward_draft", n.handleCreateForwardDraft,
+		n.mailTool("create_forward_draft", AccessWrite, n.handleCreateForwardDraft,
 			mcp.WithDescription("Create a forward draft of a message of a conversation (default: the latest). Saved to Drafts, does NOT send. The message's attachments (up to 3 MB in total) are downloaded and attached unless include_attachments is false. Returns draft_id."),
 			mcp.WithString("conversation_id", mcp.Required(), mcp.Description("Conversation ID")),
 			mcp.WithString("to", mcp.Required(), mcp.Description("Recipient email address(es), comma-separated for multiple")),
@@ -920,10 +918,10 @@ func (n *Nylas) boundMailbox(ctx context.Context) (*nylasMailbox, error) {
 		// The configured address wins (it may be an alias Nylas does not
 		// report), but a mismatch is worth a line in the log: it drives
 		// fromMe, the reply recipients and the From header.
-		log.Printf("[nylas] %s: configured address %s differs from the grant's %s", n.name, email, grantEmail)
+		nylasLog.WarnContext(ctx, "configured address differs from the address of the grant", "connection", n.name, "address", email, "grant_address", grantEmail)
 	}
 	n.bound = &nylasMailbox{grantID: g.ID, email: email, provider: g.Provider}
-	log.Printf("[nylas] %s: grant %s (%s)", n.name, g.ID, g.Provider)
+	nylasLog.InfoContext(ctx, "grant resolved", "connection", n.name, "grant", g.ID, "provider", g.Provider)
 	return n.bound, nil
 }
 
@@ -2052,7 +2050,7 @@ func (n *Nylas) handleGetAttachment(ctx context.Context, req mcp.CallToolRequest
 	}
 	outputFile := req.GetString("output_file", "")
 	if outputFile != "" {
-		if _, err := validateOutputFile(outputFile); err != nil {
+		if _, err := validateOutputFile(ctx, outputFile); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 	}

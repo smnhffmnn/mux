@@ -6,16 +6,17 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"log"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
+
+	"github.com/smnhffmnn/mux/internal/logging"
 )
 
 // HostKeyPolicy decides which server key is accepted. Exactly one of the
@@ -34,9 +35,6 @@ type HostKeyPolicy struct {
 	// Insecure accepts any key. Kept for the tunnel's insecure_host_key flag;
 	// the connection type has no way to set it.
 	Insecure bool
-	// Logf receives a line per known_hosts entry that had to be skipped;
-	// nil = log.Printf.
-	Logf func(format string, args ...any)
 }
 
 // DefaultKnownHostsFiles returns the files mux consults: its own
@@ -85,9 +83,10 @@ type HostKeyVerifier struct {
 	//
 	// This is what OpenSSH does, and without it a known host fails as a
 	// mismatch: a server usually holds an RSA, an ECDSA and an Ed25519 key and
-	// presents whichever the client lists first. x/crypto lists Ed25519 last,
-	// while OpenSSH clients prefer it — so a typical ~/.ssh/known_hosts has the
-	// Ed25519 key, and a client that does not ask for it is shown ECDSA.
+	// presents whichever the client lists first. x/crypto lists Ed25519 after
+	// RSA and ECDSA, while OpenSSH clients prefer it — so a typical
+	// ~/.ssh/known_hosts has the Ed25519 key, and a client that does not ask
+	// for it first is shown ECDSA.
 	Algorithms func(addr string) []string
 }
 
@@ -139,11 +138,7 @@ func (p HostKeyPolicy) Verifier() (*HostKeyVerifier, error) {
 		return &HostKeyVerifier{Callback: cb, Description: desc + " (none present)"}, nil
 	}
 
-	logf := p.Logf
-	if logf == nil {
-		logf = log.Printf
-	}
-	inner, origin, err := loadKnownHosts(existing, logf)
+	inner, origin, err := loadKnownHosts(existing)
 	if err != nil {
 		return nil, err
 	}
@@ -256,19 +251,32 @@ func probeKey() ssh.PublicKey {
 }
 
 // loadKnownHosts builds the knownhosts callback from files, skipping lines the
-// parser rejects. OpenSSH ignores a malformed line; x/crypto's knownhosts.New
-// refuses the whole file — and a user's ~/.ssh/known_hosts does accumulate
-// junk (an ssh error message appended by a script, say). One bad line must not
-// take every SSH connection down with it.
+// parser rejects. OpenSSH ignores a malformed line, and a user's
+// ~/.ssh/known_hosts does accumulate junk (an ssh error message appended by a
+// script, say). One bad line must not take every SSH connection down with it,
+// and it must not disappear without a trace either: each skipped line is
+// logged as a warning.
 //
-// The filter uses knownhosts.New itself as the judge, not a stricter
-// pre-parser: the content goes into a temporary file, and each time New
-// reports "file:line: error" that line is blanked and New runs again. So a
-// line is dropped exactly when the verifying parser would have refused it —
-// a trailing multi-word comment, which the parser accepts, stays. Blanking
-// rather than deleting keeps line numbers aligned with the original for
-// mismatch reports; origin maps the temporary names back for those reports.
-func loadKnownHosts(files []string, logf func(string, ...any)) (ssh.HostKeyCallback, map[string]string, error) {
+// x/crypto's knownhosts.New cannot be handed such a file, because what it does
+// with it depends on its version: up to v0.55 at least it refuses the whole
+// file at the first bad line, v0.59 skips bad lines without a word and refuses
+// only a file that holds nothing else. So mux filters before the library sees
+// the file: every line that is neither blank nor a comment is judged on its
+// own, and the library gets a temporary copy that holds the accepted lines.
+//
+// The judge is knownhosts.New itself, not a pre-parser of mux's own: the line
+// goes into a temporary file by itself, and for a file of one line every
+// version agrees — an error exactly when the verifying parser refuses the
+// line. So a line is dropped exactly when that parser would have refused it:
+// a trailing multi-word comment, which it accepts, stays, and so do the
+// @cert-authority and @revoked markers and hashed host names. A file without
+// any valid line loads as empty: every host is unknown.
+//
+// A rejected line is blanked in the copy rather than deleted, which keeps the
+// line numbers aligned with the original for mismatch reports; origin maps the
+// temporary names back for those reports. The temporary files are gone when
+// loadKnownHosts returns: the library keeps what it parsed in memory.
+func loadKnownHosts(files []string) (ssh.HostKeyCallback, map[string]string, error) {
 	origin := make(map[string]string, len(files))
 	var tmpFiles []string
 	defer func() {
@@ -276,98 +284,166 @@ func loadKnownHosts(files []string, logf func(string, ...any)) (ssh.HostKeyCallb
 			os.Remove(f)
 		}
 	}()
+	newTmp := func() (string, error) {
+		tmp, err := os.CreateTemp("", "mux-known_hosts-*")
+		if err != nil {
+			return "", err
+		}
+		tmp.Close()
+		tmpFiles = append(tmpFiles, tmp.Name())
+		return tmp.Name(), nil
+	}
 
-	// Every file goes through a temporary copy, so a file that turns out to
-	// need no blanking costs one copy and nothing else.
-	var copies []*knownHostsCopy
-	byTmp := make(map[string]*knownHostsCopy)
+	// scratch holds the one line that is being judged; it is created when the
+	// first line needs judging that has no verdict yet.
+	var scratch string
+	judge := func(line string) (reason, err error) {
+		if reason, ok := knownHostsVerdicts.get(line); ok {
+			return reason, nil
+		}
+		if scratch == "" {
+			if scratch, err = newTmp(); err != nil {
+				return nil, err
+			}
+		}
+		if reason, err = judgeKnownHostsLine(scratch, line); err != nil {
+			return nil, err
+		}
+		knownHostsVerdicts.put(line, reason)
+		return reason, nil
+	}
+
+	// Every file goes through a temporary copy, whether a line had to be
+	// blanked or not: one way to load a file, not two.
+	var load []string
 	for _, file := range files {
 		data, err := os.ReadFile(file)
 		if err != nil {
 			return nil, nil, fmt.Errorf("read known_hosts %s: %w", file, err)
 		}
-		tmp, err := os.CreateTemp("", "mux-known_hosts-*")
+		lines := strings.Split(string(data), "\n")
+		for i, line := range lines {
+			if knownHostsLineIsEmpty(line) {
+				continue
+			}
+			reason, err := judge(line)
+			if err != nil {
+				return nil, nil, fmt.Errorf("prepare known_hosts %s: %w", file, err)
+			}
+			if reason == nil {
+				continue
+			}
+			// A line that revokes a key says which key must not be trusted.
+			// Leaving it out would trust that key again: the file is then
+			// not usable, as it was not before lines were judged one by one.
+			if strings.HasPrefix(strings.TrimSpace(line), "@revoked") && !revokesUnsupportedKey(line) {
+				return nil, nil, fmt.Errorf("%w: known_hosts %s, line %d (%v) — its key would be trusted without it", ErrRevocationUnreadable, file, i+1, reason)
+			}
+			logger.Warn("known_hosts line skipped, the parser rejects it", "path", file, "line", i+1, logging.Err(reason))
+			lines[i] = ""
+		}
+		tmp, err := newTmp()
+		if err == nil {
+			err = os.WriteFile(tmp, []byte(strings.Join(lines, "\n")), 0o600)
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("prepare known_hosts %s: %w", file, err)
 		}
-		tmp.Close()
-		tmpFiles = append(tmpFiles, tmp.Name())
-		c := &knownHostsCopy{orig: file, tmp: tmp.Name(), lines: strings.Split(string(data), "\n")}
-		copies = append(copies, c)
-		byTmp[c.tmp] = c
-		origin[c.tmp] = file
+		origin[tmp] = file
+		load = append(load, tmp)
 	}
 
-	var load []string
-	for _, c := range copies {
-		load = append(load, c.tmp)
+	cb, err := knownhosts.New(load...)
+	if err != nil {
+		// Every line left in the copies has passed the parser on its own, so
+		// this is the copy that could not be read back.
+		msg := err.Error()
+		for t, o := range origin {
+			msg = strings.ReplaceAll(msg, t, o)
+		}
+		return nil, nil, fmt.Errorf("parse known_hosts: %s", msg)
 	}
-	for attempt := 0; ; attempt++ {
-		for _, c := range copies {
-			if err := os.WriteFile(c.tmp, []byte(strings.Join(c.lines, "\n")), 0o600); err != nil {
-				return nil, nil, fmt.Errorf("prepare known_hosts %s: %w", c.orig, err)
-			}
-		}
-		cb, err := knownhosts.New(load...)
-		if err == nil {
-			return cb, origin, nil
-		}
-		tmp, line, ok := parseKnownHostsError(err.Error(), byTmp)
-		if !ok || attempt > 10000 {
-			msg := err.Error()
-			for t, o := range origin {
-				msg = strings.ReplaceAll(msg, t, o)
-			}
-			return nil, nil, fmt.Errorf("parse known_hosts: %s", msg)
-		}
-		c := byTmp[tmp]
-		if line < 1 || line > len(c.lines) || c.lines[line-1] == "" {
-			return nil, nil, fmt.Errorf("parse known_hosts %s: %v", c.orig, err)
-		}
-		if logf != nil {
-			logf("[ssh] known_hosts %s:%d: skipping line the parser rejects (%v)", c.orig, line, trimKnownHostsError(err.Error(), tmp, line))
-		}
-		c.lines[line-1] = ""
-	}
+	return cb, origin, nil
 }
 
-// parseKnownHostsError extracts file and line from knownhosts.New's error,
-// which reads "knownhosts: <file>:<line>: <reason>". The file is one of the
-// temporary copies.
-func parseKnownHostsError(msg string, byTmp map[string]*knownHostsCopy) (string, int, bool) {
-	for tmp := range byTmp {
-		idx := strings.Index(msg, tmp+":")
-		if idx < 0 {
-			continue
-		}
-		rest := msg[idx+len(tmp)+1:]
-		end := strings.IndexByte(rest, ':')
-		if end < 0 {
-			continue
-		}
-		line, err := strconv.Atoi(rest[:end])
-		if err != nil {
-			continue
-		}
-		return tmp, line, true
-	}
-	return "", 0, false
+// knownHostsLineIsEmpty reports whether line is blank or a comment, the way
+// the knownhosts parser decides it: after the carriage return of a CRLF line
+// ending, only space and tab count as whitespace. Such a line never reaches
+// the parser and needs no judging.
+func knownHostsLineIsEmpty(line string) bool {
+	line = strings.Trim(strings.TrimSuffix(line, "\r"), " \t")
+	return line == "" || line[0] == '#'
 }
 
-// trimKnownHostsError reduces the parser's error to its reason.
-func trimKnownHostsError(msg, tmp string, line int) string {
-	prefix := fmt.Sprintf("%s:%d: ", tmp, line)
-	if idx := strings.Index(msg, prefix); idx >= 0 {
-		return msg[idx+len(prefix):]
-	}
-	return msg
+// knownHostsVerdicts remembers what the parser said about a line: nil for an
+// accepted one, its objection for a rejected one. The verdict depends on
+// nothing but the line, and the files are read again at every handshake of
+// every connection; without the memory each read would cost a file write per
+// line. Skipped lines are logged at every read all the same.
+var knownHostsVerdicts = lineVerdicts{max: 1 << 14}
+
+// lineVerdicts is a bounded memory of verdicts by line. When it is full it
+// starts over, which costs judging the lines in use once more.
+type lineVerdicts struct {
+	mu  sync.Mutex // guards m
+	m   map[string]error
+	max int
 }
 
-// knownHostsCopy is one known_hosts file as loadKnownHosts works on it.
-type knownHostsCopy struct {
-	orig  string
-	tmp   string
-	lines []string
+func (v *lineVerdicts) get(line string) (reason error, ok bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	reason, ok = v.m[line]
+	return reason, ok
+}
+
+func (v *lineVerdicts) put(line string, reason error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.m == nil || len(v.m) >= v.max {
+		v.m = make(map[string]error)
+	}
+	v.m[line] = reason
+}
+
+// judgeKnownHostsLine asks knownhosts.New whether it accepts line, by handing
+// it the file scratch with nothing but that line in it. reason is nil for an
+// accepted line and the parser's objection for a rejected one — which includes
+// a line longer than the parser reads. err reports that the question could not
+// be asked: scratch could not be written or opened.
+func judgeKnownHostsLine(scratch, line string) (reason, err error) {
+	if err := os.WriteFile(scratch, []byte(line), 0o600); err != nil {
+		return nil, err
+	}
+	_, perr := knownhosts.New(scratch)
+	if perr == nil {
+		return nil, nil
+	}
+	// The library returns a file error as it got it and builds a parse error
+	// from text, so the type tells the two apart.
+	var pathErr *fs.PathError
+	if errors.As(perr, &pathErr) {
+		return nil, perr
+	}
+	return errors.New(knownHostsReason(perr.Error(), scratch)), nil
+}
+
+// knownHostsReason reduces the error knownhosts.New returns for the one-line
+// file to the parser's reason, without the name of the temporary file. The
+// error reads "knownhosts: <file>:1: <reason>" or, from the versions that skip
+// bad lines, "knownhosts: <file>: no valid entries, line 1: <reason>".
+func knownHostsReason(msg, file string) string {
+	idx := strings.Index(msg, file)
+	if idx < 0 {
+		return msg
+	}
+	rest := msg[idx+len(file):]
+	for _, prefix := range []string{": no valid entries, line 1: ", ":1: "} {
+		if reason, ok := strings.CutPrefix(rest, prefix); ok {
+			return reason
+		}
+	}
+	return strings.TrimLeft(rest, ": ")
 }
 
 // unknownHostError is the error for a host no file knows. It carries the
@@ -390,4 +466,18 @@ func nonEmpty(in []string) []string {
 		return []string{"(no known_hosts files configured)"}
 	}
 	return out
+}
+
+// ErrRevocationUnreadable marks a known_hosts file with a @revoked line the
+// parser cannot read. Such a file is not used, at the start and at any
+// handshake after it: nobody can say which key the line was meant to stop.
+var ErrRevocationUnreadable = errors.New("a @revoked line cannot be read")
+
+// revokesUnsupportedKey reports whether a @revoked line names a key of a
+// type this build cannot use at all. No server can present such a key — the
+// handshake fails before the key is looked at —, so the line has nothing
+// left to stop and is skipped like any other the parser rejects.
+func revokesUnsupportedKey(line string) bool {
+	fields := strings.Fields(line)
+	return len(fields) >= 4 && fields[0] == "@revoked" && fields[2] == "ssh-dss"
 }

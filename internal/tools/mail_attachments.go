@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/smnhffmnn/mux/internal/blob"
 	"github.com/smnhffmnn/mux/internal/config"
+	"github.com/smnhffmnn/mux/internal/telemetry"
 )
 
 // The attachments argument of the tools that write mail (the draft tools of
@@ -206,7 +208,10 @@ func openInputAttachment(given, nameOverride string) (inputAttachment, error) {
 		return f, fmt.Errorf("attachments: %s is not usable: %w", clean, err)
 	}
 	if blobInfo == nil && insideOwnConfig(clean) {
-		return f, fmt.Errorf("attachments: %s lies in mux's own configuration directory, which holds its credentials — mux attaches no file from there", clean)
+		return f, &attachmentRefusal{fmt.Sprintf("attachments: %s lies in mux's own configuration directory, which holds its credentials — mux attaches no file from there", clean)}
+	}
+	if blobInfo == nil && insideOwnState(clean) {
+		return f, &attachmentRefusal{errOwnFiles("attachments", clean).Error()}
 	}
 	if !fi.Mode().IsRegular() {
 		return f, fmt.Errorf("attachments: %s is not a regular file", clean)
@@ -241,6 +246,25 @@ func openInputAttachment(given, nameOverride string) (inputAttachment, error) {
 	return inputAttachment{path: clean, name: name, contentType: ct, size: fi.Size(), modTime: fi.ModTime(), blob: blobInfo, given: display}, nil
 }
 
+// attachmentRefusal is the error for a file mux does not attach because of
+// where it lies: in its own configuration directory or its own state
+// directory. It is a rule, not a fault of the arguments, and the call that
+// meets it is recorded as refused (markAttachmentRefusal).
+type attachmentRefusal struct{ message string }
+
+func (e *attachmentRefusal) Error() string { return e.message }
+
+// markAttachmentRefusal records the call as refused when err — what
+// parseInputAttachments returned — says that a file lies where mux reads
+// none from. The tools that take the attachments argument call it with the
+// error before they report it; any other error is left as it is.
+func markAttachmentRefusal(ctx context.Context, err error) {
+	var refused *attachmentRefusal
+	if errors.As(err, &refused) {
+		telemetry.MarkRefused(ctx, telemetry.RefusedPath, refused.message)
+	}
+}
+
 // insideOwnConfig reports whether path lies in mux's configuration directory
 // — the connection list, and on machines without a keyring the secrets of
 // every connection. A path argument reads whatever mux can read, and that is
@@ -259,30 +283,42 @@ func insideOwnConfig(path string) bool {
 	// output directory: the files that lie directly in the configuration
 	// directory (the configuration, the secrets, their backups) are
 	// recognised by what they are, wherever the name is.
-	if fi, err := os.Stat(path); err == nil {
-		entries, _ := os.ReadDir(config.Dir())
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
-			}
-			if own, err := e.Info(); err == nil && os.SameFile(fi, own) {
+	if sameAsFileIn(path, config.Dir()) {
+		return true
+	}
+	// The configuration that was loaded, wherever it lies: --config may
+	// name a file outside the directory.
+	if loaded := config.LoadedPath(); loaded != "" {
+		if resolveExisting(path) == resolveExisting(loaded) || strings.EqualFold(filepath.Clean(path), loaded) {
+			return true
+		}
+		if a, err := os.Stat(path); err == nil {
+			if b, err := os.Stat(loaded); err == nil && os.SameFile(a, b) {
 				return true
 			}
 		}
 	}
-	return liesWithin(path, config.Dir()) && !liesWithin(path, defaultOutputDir())
+	return liesIn(path, config.Dir()) && !liesWithin(path, defaultOutputDir()) && !below(path, defaultOutputDir())
+}
+
+// below reports whether path lies under dir by its name alone. It answers
+// for a directory that does not exist yet — the default output directory
+// before the first result is written to it.
+func below(path, dir string) bool {
+	rel, err := filepath.Rel(resolveExisting(dir), resolveExisting(path))
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // liesWithin reports whether dir is one of the directories above path, as
-// the file system sees it.
+// the file system sees it. path need not exist: what does exist of it is
+// resolved, so a file that is yet to be created below a link into dir is
+// found to lie there.
 func liesWithin(path, dir string) bool {
 	target, err := os.Stat(dir)
 	if err != nil {
 		return false // no such directory, nothing lies in it
 	}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		path = resolved
-	}
+	path = resolveExisting(path)
 	for parent := filepath.Dir(path); ; parent = filepath.Dir(parent) {
 		if fi, err := os.Stat(parent); err == nil && os.SameFile(fi, target) {
 			return true
@@ -290,6 +326,23 @@ func liesWithin(path, dir string) bool {
 		if parent == filepath.Dir(parent) {
 			return false
 		}
+	}
+}
+
+// resolveExisting resolves the links in the part of path that exists and
+// appends the rest as it stands.
+func resolveExisting(path string) string {
+	rest := ""
+	for p := path; ; {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Join(resolved, rest)
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return path
+		}
+		rest = filepath.Join(filepath.Base(p), rest)
+		p = parent
 	}
 }
 
