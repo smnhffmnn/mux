@@ -13,7 +13,8 @@ mux is a [Model Context Protocol](https://modelcontextprotocol.io) gateway that 
 - **API Integrations** -- Microsoft Graph (mail, calendar, SharePoint), Google Workspace (Drive, Docs, Sheets, Gmail, Calendar, Tasks), Google Tag Manager, Google Gemini, OpenAI, ElevenLabs, Brave Search, Firecrawl, Hyperbrowser (stealth browser), fal.ai (async inference queue), Higgsfield (image/video generation via its hosted MCP), Recraft + Ideogram (image generation), Asana, YouTrack (REST: issues, comments, change history, attachments, agile boards, administration), IMAP mail (conversations in every folder, attachments, archive/move, folder management, drafts with attachments — with optional SMTP sending), Supabase (Management API: Edge Functions deployed from a checkout — a tree blob or a local path — with the CLI's file set, database migrations from the checkout, secrets, SQL, logs), Nylas mail (Gmail, Microsoft 365 and IMAP behind one type — conversations with ball position, archive/move, drafts and sending; one mailbox per connection, or every grant of the application with grant, connector and webhook administration), bunq (bank accounts, payments, events and statements behind the bunq public API — the way in with RSA key, installation, device and session done by mux; money moves only as a draft the owner accepts in the app), Hetzner Cloud (one project behind the Cloud API: servers, volumes, networks, firewalls, IPs, load balancers, images, server types with prices and availability, actions, metrics, DNS zones and record sets — a resource registry checked against Hetzner's OpenAPI document; read-only, lifecycle and protected-resource guards in code)
 - **Generic HTTP** -- connect any REST API with token auth (Bearer or Basic) or as a Google service account (Search Console, Google Ads and other Google APIs), custom headers, file output and multipart file upload
 - **Blobs** -- files between the agent and mux without a shared disk: upload to `POST /blob` and pass `blob:<id>` where a tool takes a file or a directory tree; results that carry a file name a blob to fetch instead of a path, and oversized responses are kept whole instead of cut off
-- **SSH Hosts** -- run commands and copy files on remote hosts with the key held by mux (or the user's ssh-agent): arguments as a list, allow/deny lists per host, read-only mode, pinned host keys, every operation logged and served on `/audit/ssh`
+- **SSH Hosts** -- run commands and copy files on remote hosts with the key held by mux (or the user's ssh-agent): arguments as a list, allow/deny lists per host, read-only mode, pinned host keys, every operation recorded and served on `/audit/ssh`
+- **Activity and Logs** -- every tool call is recorded with its arguments (summarized, secrets left out), outcome and the requests, statements and commands it led to; `mux activity` and `mux logs` on the command line, an Activity and a Log view in the desktop app, loopback endpoints for scripts; structured diagnostic log; optional export to an OpenTelemetry collector (OTLP)
 - **Git Credentials** -- serve PATs from the secret store to git via `mux git-credential`
 - **WireGuard and SSH Tunnels** -- reach databases on private networks through userspace WireGuard (no root, no VPN client) or port forwarding over SSH (passphrase-protected keys and ssh-agent supported)
 - **Remote Provisioning** -- centrally manage connections and tunnels for your team from one or more HTTP endpoints (configure multiple `[[provisioning]]` blocks to combine sources)
@@ -261,7 +262,7 @@ secret_set key=vault-telegram-chat-id value=<chat-id>
 secret_set key=vault-discord-webhook value=https://discord.com/api/webhooks/...
 ```
 
-If multiple channels are configured, notifications are sent to all of them. If none are configured, approval requests are logged to stdout.
+If multiple channels are configured, notifications are sent to all of them. If none are configured, approval requests are written to the log (and to stderr, except in a stdio instance).
 
 A PreToolUse hook script for Claude Code is included at `scripts/approval-hook.sh`.
 
@@ -293,6 +294,7 @@ A PreToolUse hook script for Claude Code is included at `scripts/approval-hook.s
 | [Configuration](docs/configuration.md) | Complete TOML reference, environment variables, keychain conventions |
 | [Connections](docs/connections.md) | Every connection type with fields, examples, and exposed MCP tools |
 | [Blobs](docs/blobs.md) | The temporary file store: routes, `blob:<id>` and `output_file = "blob"`, lifetime, trees |
+| [Observability](docs/observability.md) | The activity journal and the diagnostic log: what is recorded, `mux activity` and `mux logs`, OpenTelemetry export, the rules for code; [why it is built this way](docs/design-observability.md) |
 | [Tunnels](docs/tunnels.md) | WireGuard and SSH tunnel architecture, configuration, fail-closed logic |
 | [Provisioning](docs/provisioning.md) | Remote provisioning API contract, JSON schema, server examples |
 | [Deployment](docs/deployment.md) | Building, cross-compilation, systemd, Docker, CI/CD |

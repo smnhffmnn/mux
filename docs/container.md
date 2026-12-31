@@ -60,9 +60,14 @@ keychain in the container — the keyring probe fails immediately
 Mount it read-write. The config-management MCP tools (`connection_add`,
 `secret_set`, …) write `config.toml` and `secrets.toml`.
 
-The log file lives outside the config directory, at `/state/mux/mux.log`
-(`XDG_STATE_HOME=/state`). The same lines go to stderr and `docker logs`; mount
-`/state/mux` only to keep the file across container restarts.
+The log and the activity journal live outside the config directory, in
+`/state/mux/` (`XDG_STATE_HOME=/state`): `mux.log` and `activity.jsonl`, see
+[Observability](observability.md). The log records also go to stderr and
+`docker logs` — as text, or as JSON with `MUX_LOG_FORMAT=json` — including one
+line per tool call. The journal itself is a file only: mount `/state/mux` to
+keep it across container restarts, and for `mux activity` and
+`GET /audit/ssh` to reach back before the last start. Without a writable state
+directory mux keeps the last 500 calls in memory and says so in the log.
 
 **Environment** — individual settings and secrets (`MUX_PORT`, and the
 per-connection variables listed in `config.example.toml`). Fine for single

@@ -108,15 +108,35 @@ When `exclusive = true`, secrets written via `secret_set` are stored only in the
 
 The vault requires TLS for WebAuthn. See the [Vault section in the README](../README.md#vault-encrypted-secret-store) for setup, unlock methods, MCP tools, and HTTP API reference.
 
-## Logs
+## Logs and activity
 
-mux writes its diagnostics to `$XDG_STATE_HOME/mux/mux.log` (default `~/.local/state/mux/mux.log`; on Windows `%USERPROFILE%\.mux\logs\mux.log`), in every mode — including stdio, where stdout belongs to the MCP protocol and log output used to be discarded entirely. Desktop and headless instances additionally keep logging to stderr. Every line carries the writing instance's pid, because a desktop app and stdio bridges may share the file.
+mux keeps two files in `$XDG_STATE_HOME/mux/` (default `~/.local/state/mux/`; on Windows `%USERPROFILE%\.mux\logs\`), in every mode: `mux.log`, the diagnostic log — what mux itself is doing — and `activity.jsonl`, the journal of what agents did through it: one record per tool call with its arguments (summarized), its outcome and the requests, statements, commands and files it led to. Both are JSON Lines, shared by every mux process on the machine, and rotated at 10 MB with four older generations kept.
 
-The file is rotated at startup once it exceeds 5 MB; one previous generation is kept as `mux.log.1`.
+Read them with `mux logs` and `mux activity`, or in the **Log** and **Activity** views of the desktop app. Desktop and headless instances also write the log to stderr, as text or — with `stderr_format = "json"` — as JSON; a stdio instance writes errors only.
 
-A file a tool writes to the disk of the machine running mux — `output_file` with a path, or the output directory of a stdio instance — leaves one line: `[output] wrote "<path>" (<n> bytes)`. The agent chooses these paths, and the content may come from outside (a mail attachment, a download); the log is where the owner of the machine sees afterwards what landed where. SSH downloads are in the SSH audit lines; files written under `output_dir` (Gemini, Supabase `function_get`) are not logged yet.
+```toml
+[log]
+level = "info"            # debug, info, warn, error
+stderr_format = "text"    # text or json
+max_size = "10MB"         # per file
+max_files = 4             # rotated generations kept per file
 
-The desktop app shows the active log path under **About**, with an *Open Folder* button. Connection tests (the **Test** button) log every step — tunnel resolution, target endpoint, HTTP status — at a level of detail normal operation doesn't produce, which makes the log the first place to look when a connection misbehaves.
+[log.levels]              # a level of its own for single components
+# wireguard = "debug"
+
+[activity]
+arguments = "names"       # how much of tool arguments is recorded: names, summary or full
+log = true                # one line per tool call in the diagnostic log
+
+[telemetry]
+endpoint = ""             # OTLP/HTTP collector for traces and logs; empty = no export
+```
+
+`MUX_LOG_LEVEL`, `MUX_LOG_FORMAT` and `MUX_TELEMETRY_ENDPOINT` override `level`, `stderr_format` and `endpoint`.
+
+Connection tests (the **Test** button) log every step — tunnel resolution, target endpoint, HTTP status — at level `debug`, and their outcome at `info`; `MUX_LOG_LEVEL=debug`, or `test = "debug"` under `[log.levels]`, makes the log the first place to look when a connection misbehaves.
+
+Everything else — the record format, what is and is not recorded, the commands, export to OpenTelemetry — is on its own page: [Observability](observability.md).
 
 ## Secrets
 
@@ -162,6 +182,7 @@ The vault is the recommended replacement for this plaintext fallback.
 | `tunnel-{name}-private-key-passphrase` | SSH tunnel: passphrase of the private key |
 | `tunnel-{name}-preshared-key` | WireGuard preshared key (base64) |
 | `provisioning-token` | Remote provisioning bearer token |
+| `telemetry-headers` | Headers for the OpenTelemetry collector, in the format of `OTEL_EXPORTER_OTLP_HEADERS` (`name=value,name=value`) |
 
 Secrets can be set via:
 1. The `secret_set` MCP tool (at runtime, via your MCP client)

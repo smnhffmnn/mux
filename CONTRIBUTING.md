@@ -6,7 +6,7 @@ Thank you for your interest in contributing! This document provides guidelines f
 
 ### Prerequisites
 
-- Go 1.24+ (check `go.mod` for the exact version)
+- Go 1.26+ (check `go.mod` for the exact version)
 - Node.js 22+ (for the desktop frontend)
 - Make
 
@@ -31,11 +31,15 @@ internal/
 ├── bridge/     # stdio↔HTTP relay to an already-running instance
 ├── config/     # Configuration loading, secret management, keychain
 ├── health/     # /health report: provisioning, tunnels, registered connections
-├── logging/    # Log file setup and rotation
+├── activity/   # The activity journal: one record per tool call, its store and its readers
+├── journal/    # JSON Lines files shared by several processes: append, rotation, reverse read, follow
+├── logging/    # The diagnostic log: slog handler, sinks (file, stderr), reading the log file
 ├── oauth/      # Browser-based OAuth 2.0 flow for proxy connections (discovery, PKCE, /oauth/* routes)
 ├── provisioning/ # Remote provisioning client
 ├── proxy/      # MCP proxy mounts (OAuth, bearer token)
 ├── sshclient/  # SSH client for the ssh connection type (auth, host keys)
+├── telemetry/  # OpenTelemetry instrumentation: tool call middleware, operations, argument summary, OTLP export
+├── redact/     # What turns text from outside into text for a record: credentials, URLs, SQL, command lines
 ├── tools/      # MCP tool implementations (DB, API, config management)
 ├── tunnel/     # SSH tunnel transport
 ├── vault/      # Encrypted secret store, WebAuthn, approval flow
@@ -50,7 +54,7 @@ register.go     # Connection registration and hot-reload
 
 1. Add a `Type<Name>` constant in `internal/config/identifiers.go` (the wire-format string is the constant's value)
 2. Add the type to `AllTypes` in `internal/config/types.go` using the new constant
-3. Create a tool file in `internal/tools/` (see existing ones as examples)
+3. Create a tool file in `internal/tools/` (see existing ones as examples); every `ToolDef` declares `Access`, and the type's HTTP client is built on `telemetry.Transport` (see [docs/observability.md](docs/observability.md#rules-for-code))
 4. Add a case in `tools.RegisterConnection()` in `internal/tools/tools.go`
 5. Add a TOML example in `config.example.toml`
 6. Document in `docs/connections.md`
@@ -69,7 +73,8 @@ register.go     # Connection registration and hot-reload
 
 - Standard Go formatting (`gofmt`)
 - Error wrapping with `%w` for context
-- Structured logging via `log.Printf("[component] message")`
+- Logging through `log/slog` with the component's logger (`logging.For("component")`): a constant message, everything that varies as attributes — see the rules in [docs/observability.md](docs/observability.md#rules-for-code)
+- Every tool declares its access (`ToolDef.Access`); HTTP clients are built on `telemetry.Transport`; guards refuse with `telemetry.Refuse`
 - Mutex discipline: document what each mutex protects
 - No `panic` in library code — return errors
 
