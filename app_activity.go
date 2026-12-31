@@ -212,7 +212,13 @@ func (a *App) GetActivityCall(id string) *ActivityDetail {
 	if len(r.Arguments) > 0 {
 		var doc any
 		if json.Unmarshal(r.Arguments, &doc) == nil {
-			d.ArgumentsJSON = jsonLine(doc, true)
+			if _, names := doc.([]any); names {
+				// Only the names were recorded: one beside the other,
+				// as the list shows them.
+				d.ArgumentsJSON = printable(argumentLine(r.Arguments, 4096))
+			} else {
+				d.ArgumentsJSON = jsonLine(doc, true)
+			}
 		}
 	}
 	if r.Result != nil {

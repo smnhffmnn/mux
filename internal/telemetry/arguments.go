@@ -709,9 +709,14 @@ func (r reducer) text(name, s string) any {
 	}
 	kept := r.scrubbed(s, func(t string) string {
 		if isURL {
-			t = redact.URLArgument(t)
-		}
-		if !label(t) {
+			// A URL is cleaned by rule — no user, no password, no value
+			// of its query — and says what the call was about however
+			// long its path is: it is kept as far as the URL of a
+			// request is.
+			if t = redact.URLArgument(t); !plain(t, summaryURL) {
+				return ""
+			}
+		} else if !label(t) {
 			return ""
 		}
 		return redact.Scrub(t)
@@ -729,8 +734,16 @@ const maxURLArgument = 16 * 1024
 // label reports whether a text is short enough and plain enough to be a
 // name, an ID, a subject — something that says what the call was about —
 // rather than something that was written.
-func label(s string) bool {
-	if len(s) > summaryString {
+func label(s string) bool { return plain(s, summaryString) }
+
+// summaryURL is the longest URL or path the summary keeps: the length a
+// URL of an operation is kept to.
+const summaryURL = 1024
+
+// plain reports whether a text of at most max bytes holds nothing but
+// printable characters.
+func plain(s string, max int) bool {
+	if len(s) > max {
 		return false
 	}
 	for _, r := range s {

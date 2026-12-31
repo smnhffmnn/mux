@@ -286,3 +286,31 @@ func TestTheDefaultRecordsNamesOnly(t *testing.T) {
 // The tests of this package look at what a call recorded and record in
 // summary unless they say otherwise, whatever order they run in.
 func init() { SetArgumentsMode(ArgumentsSummary) }
+
+// A path or a URL is cleaned by rule and kept at the length a URL of a
+// request is kept at: an API path is longer than a label and still says
+// what the call was about.
+func TestALongPathIsKeptAsAURL(t *testing.T) {
+	if err := SetArgumentsMode(ArgumentsSummary); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v1/workspaces/demo/projects/dc09b138-8b0e-45f1-8c14-823f5a41743c/work-items/653d8bd2-169e-4fa3-a6f6-ca771c47f51c/?fields=sequence_id,state&token=S3CRET"
+	if len(path) <= summaryString {
+		t.Fatal("the path of this test is no longer than a label")
+	}
+	got, _ := summarizeArguments(map[string]any{"path": path, "note": strings.Repeat("x", len(path))}, ToolInfo{})
+	if !strings.Contains(got, "/work-items/653d8bd2-169e-4fa3-a6f6-ca771c47f51c/") || strings.Contains(got, "S3CRET") || strings.Contains(got, "sequence_id") {
+		t.Errorf("a long path: %s", got)
+	}
+	if !strings.Contains(got, fmt.Sprintf("(%d characters)", len(path))) {
+		t.Errorf("a long text that is no URL is not recorded as its size: %s", got)
+	}
+	// Beyond the length of a URL it is its size again, and so is one with
+	// characters a terminal acts on.
+	for _, long := range []string{"/a/" + strings.Repeat("b", summaryURL), "/a/\x1b[2J" + strings.Repeat("b", 200)} {
+		got, _ := summarizeArguments(map[string]any{"path": long}, ToolInfo{})
+		if !strings.Contains(got, "characters)") {
+			t.Errorf("%d bytes of path: %.80s", len(long), got)
+		}
+	}
+}

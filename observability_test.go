@@ -352,6 +352,12 @@ func TestOutputCannotRepaintTheTerminal(t *testing.T) {
 	if got := argumentLine(json.RawMessage(`{"b":"two words","a":1,"c":""}`), 100); got != `a=1 b="two words" c=""` {
 		t.Errorf("argumentLine = %q", got)
 	}
+	if got := argumentsField(json.RawMessage(`["a","b c"]`)); got != `a "b c"` {
+		t.Errorf("argumentsField of names = %q", got)
+	}
+	if got := argumentsField(json.RawMessage(`{"a":"b"}`)); got != `{"a":"b"}` {
+		t.Errorf("argumentsField of a summary = %q", got)
+	}
 	if got := argumentLine(json.RawMessage(`["a","b c"]`), 100); got != `a "b c"` {
 		t.Errorf("argumentLine of names = %q", got)
 	}
