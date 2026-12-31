@@ -164,7 +164,9 @@ export class ActivityDetail {
         }
         if (!("argumentsJson" in $$source)) {
             /**
-             * ArgumentsJSON is the argument summary as an indented JSON document.
+             * ArgumentsJSON is the argument summary as an indented JSON document,
+             * or the names of the arguments on one line where only they were
+             * recorded.
              * @member
              * @type {string}
              */

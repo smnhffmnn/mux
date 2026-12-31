@@ -287,80 +287,43 @@ func TestTheDefaultRecordsNamesOnly(t *testing.T) {
 // summary unless they say otherwise, whatever order they run in.
 func init() { SetArgumentsMode(ArgumentsSummary) }
 
-// A path or a URL of the plain shape is kept at the length a URL of a
-// request is kept at: an API path is longer than a label and still says
-// what the call was about.
-func TestALongPathIsKeptAsAURL(t *testing.T) {
+// A text under a URL name is cleaned as a URL and kept like any other text:
+// up to the length of a label. A longer one is its size, whatever it holds —
+// the rules that clean a URL do not know every shape such an argument
+// takes, and the URL a call really requested is among its operations.
+func TestALongTextUnderAURLNameIsItsSize(t *testing.T) {
 	if err := SetArgumentsMode(ArgumentsSummary); err != nil {
 		t.Fatal(err)
 	}
-	path := "/api/v1/workspaces/demo/projects/dc09b138-8b0e-45f1-8c14-823f5a41743c/work-items/653d8bd2-169e-4fa3-a6f6-ca771c47f51c/?fields=sequence_id,state&token=S3CRET"
-	if len(path) <= summaryString {
-		t.Fatal("the path of this test is no longer than a label")
-	}
-	got, _ := summarizeArguments(map[string]any{"path": path, "note": strings.Repeat("x", len(path))}, ToolInfo{})
-	if !strings.Contains(got, "/work-items/653d8bd2-169e-4fa3-a6f6-ca771c47f51c/") || strings.Contains(got, "S3CRET") || strings.Contains(got, "sequence_id") {
-		t.Errorf("a long path: %s", got)
-	}
-	if !strings.Contains(got, fmt.Sprintf("(%d characters)", len(path))) {
-		t.Errorf("a long text that is no URL is not recorded as its size: %s", got)
-	}
-	// Up to the length of a URL and not beyond.
-	for n, kept := range map[int]bool{summaryURL: true, summaryURL + 1: false} {
-		long := "/a/" + strings.Repeat("b", n-3)
-		got, _ := summarizeArguments(map[string]any{"path": long}, ToolInfo{})
-		if strings.Contains(got, "/a/bbb") != kept {
-			t.Errorf("%d bytes of path, kept = %v: %.60s", n, !kept, got)
-		}
-	}
-}
-
-// Longer than a label, a text under a URL name is kept only in the shape
-// the rules clean whole. What else such an argument can hold is recorded as
-// its size, as any long text is.
-func TestALongURLOfAnotherShapeIsItsSize(t *testing.T) {
-	if err := SetArgumentsMode(ArgumentsSummary); err != nil {
-		t.Fatal(err)
+	got, _ := summarizeArguments(map[string]any{"path": "/api/v1/items/7?fields=state&token=S3CRET"}, ToolInfo{})
+	if !strings.Contains(got, "/api/v1/items/7?fields=") || strings.Contains(got, "S3CRET") || strings.Contains(got, "=state") {
+		t.Errorf("a short path: %s", got)
 	}
 	filler := strings.Repeat("a", 130)
 	for name, value := range map[string]string{
+		"a plain path":                  "/api/v1/workspaces/demo/projects/" + filler + "/work-items/7/",
 		"a second URL inside the path":  "https://web.archive.org/web/20260102030405/https://deploy:hunter2S3@git.internal.example/platform/" + filler + "/README.md",
 		"a data URL":                    "data:application/json;base64," + strings.Repeat("aHVudGVyMlMz", 14),
 		"a query without its mark":      "account=jane&sig=0123456789abcdef0123456789abcdef&session=hunter2S3&filler=" + filler,
+		"a token as the whole query":    "https://newsletter.shop.example/en/account/" + filler + "/confirm?aHVudGVyMlMzaHVudGVyMlMzaHVudGVyMlMz==",
+		"a token in front of an @":      "https://files.example/by-address/" + filler + "/hunter2S30123456789abcdef@git.internal.example/x",
 		"parameters behind a semicolon": "/app/" + filler + ";jsessionid=hunter2S30123456789abcdef0123456789/x",
 		"a sentence":                    "my password is hunter2S3 and here are " + filler + " more characters",
-		"a control character":           "/a/\x1b[2J" + filler,
 		"a path of Windows":             `C:\Users\jane\hunter2S3\` + filler,
 	} {
 		for _, argument := range []string{"path", "url", "link", "file_url"} {
 			got, _ := summarizeArguments(map[string]any{argument: value}, ToolInfo{})
-			if strings.Contains(got, "hunter2S3") || strings.Contains(got, "aHVudGVy") || !strings.Contains(got, "characters)") {
+			if strings.Contains(got, "hunter2S3") || strings.Contains(got, "aHVudGVy") || strings.Contains(got, filler) || !strings.Contains(got, "characters)") {
 				t.Errorf("%s under %q: %.120s", name, argument, got)
 			}
 		}
 	}
 }
 
-// Many long URLs do not cost a call what else it says: when the summary
-// does not fit with them at length, they are kept as short as any text, and
-// only if it still does not fit does everything become a size.
-func TestLongURLsGiveWayBeforeTheRest(t *testing.T) {
-	if err := SetArgumentsMode(ArgumentsSummary); err != nil {
-		t.Fatal(err)
-	}
-	args := map[string]any{"issue": "DEMO-42", "subject": "Quarterly report"}
-	for i := 0; i < 24; i++ {
-		args[fmt.Sprintf("file_%02d_url", i)] = fmt.Sprintf("https://files.example/exports/%02d/%s/report.pdf", i, strings.Repeat("d", 200))
-	}
-	got, _ := summarizeArguments(args, ToolInfo{})
-	if !strings.Contains(got, "DEMO-42") || !strings.Contains(got, "Quarterly report") || len(got) > summaryTotal {
-		t.Errorf("%d bytes: %.200s", len(got), got)
-	}
-}
-
 // Full keeps what was passed up to its own limit: between the limit of a
-// summary and that of this mode nothing is reduced, and beyond it the call
-// is recorded as its summary.
+// summary and that of this mode nothing is reduced. A call with more — in
+// one argument or in several together — is recorded as its summary, which
+// still says what it was about.
 func TestFullKeepsArgumentsUpToItsOwnLimit(t *testing.T) {
 	t.Cleanup(func() { SetArgumentsMode(ArgumentsSummary) })
 	if err := SetArgumentsMode(ArgumentsFull); err != nil {
@@ -373,9 +336,15 @@ func TestFullKeepsArgumentsUpToItsOwnLimit(t *testing.T) {
 			t.Errorf("a body of %d bytes in full mode: %.120s", len(body), got)
 		}
 	}
-	body := strings.Repeat("lorem ipsum ", (fullTotal+1200)/12)
-	got, _ := summarizeArguments(map[string]any{"subject": "Quarterly report", "body": body}, ToolInfo{})
-	if strings.Contains(got, "lorem") || !strings.Contains(got, "Quarterly report") || !strings.Contains(got, "characters)") {
-		t.Errorf("a body of %d bytes in full mode: %.120s", len(body), got)
+	text := func(n int) string { return strings.Repeat("lorem ipsum ", n/12) }
+	for name, args := range map[string]map[string]any{
+		"one argument over the limit":               {"subject": "Quarterly report", "body": text(fullTotal + 1200)},
+		"two arguments over the limit together":     {"subject": "Quarterly report", "body": text(9000), "text": text(9000)},
+		"one over the limit and one that would fit": {"subject": "Quarterly report", "body": text(fullTotal + 1200), "text": text(10000)},
+	} {
+		got, _ := summarizeArguments(args, ToolInfo{})
+		if strings.Contains(got, "lorem") || !strings.Contains(got, "Quarterly report") || !strings.Contains(got, "characters)") || len(got) > summaryTotal {
+			t.Errorf("%s, in full mode: %d bytes, %.160s", name, len(got), got)
+		}
 	}
 }

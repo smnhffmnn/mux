@@ -363,6 +363,11 @@ func TestOutputCannotRepaintTheTerminal(t *testing.T) {
 	if got := argumentsView(json.RawMessage(`{"a":"b"}`), true); got != "{\n  \"a\": \"b\"\n}" {
 		t.Errorf("argumentsView of a summary, indented = %q", got)
 	}
+	// Pairs of one length stand by name, and a length is counted in
+	// characters.
+	if got := argumentLine(json.RawMessage(`{"zzzz":"1","b":"22","a":"33","é":"éé"}`), 100); got != `a=33 b=22 é=éé zzzz=1` {
+		t.Errorf("argumentLine of pairs of one length = %q", got)
+	}
 	// What names the call stands in front of what was written, whatever
 	// the names are.
 	full := json.RawMessage(`{"body":"{\"state\": \"d5785bb3-9dbd-4c95-bcbb-0afd2f746995\"}","method":"PATCH","output_file":"blob","path":"/api/v1/items/7"}`)

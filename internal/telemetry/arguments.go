@@ -161,7 +161,9 @@ func summarizeArguments(raw any, info ToolInfo) (summary string, secrets []strin
 	if len(args) == 0 {
 		return "", nil
 	}
-	r := reducer{info: info, mode: currentArgumentsMode(), secrets: &secrets}
+	// tooLarge: an argument alone was more than full mode keeps of a call.
+	var tooLarge bool
+	r := reducer{info: info, mode: currentArgumentsMode(), secrets: &secrets, tooLarge: &tooLarge}
 	// The values of the secret arguments are collected in every mode, in a
 	// walk of their own: the summary stops at a depth, at a count and at
 	// whatever is content, and a password is no less one for standing in
@@ -206,19 +208,11 @@ func summarizeArguments(raw any, info ToolInfo) (summary string, secrets []strin
 	if err != nil {
 		return "", secrets
 	}
-	if r.mode == ArgumentsFull && len(out) > fullTotal {
+	if r.mode == ArgumentsFull && (len(out) > fullTotal || tooLarge) {
 		// Too much to keep in full. The summary of the same call is the
 		// next best thing: it still says who a mail went to and what it
 		// was about, where sizes alone would not.
 		r.mode = ArgumentsSummary
-		if out, err = marshalPlain(r.object(args, 0)); err != nil {
-			return "", secrets
-		}
-	}
-	if len(out) > summaryTotal && !r.shortURLs && r.mode != ArgumentsFull {
-		// Too large with its URLs at length: with them as short as any
-		// other text, the call may still say what it was about.
-		r.shortURLs = true
 		if out, err = marshalPlain(r.object(args, 0)); err != nil {
 			return "", secrets
 		}
@@ -276,9 +270,9 @@ func marshalPlain(v any) ([]byte, error) {
 type reducer struct {
 	info ToolInfo
 	mode string
-	// shortURLs keeps a URL only as far as a label is kept: the summary
-	// of a call whose long URLs do not fit into it.
-	shortURLs bool
+	// tooLarge is set when one argument alone is more than full mode
+	// keeps of a call: the call is then recorded as its summary.
+	tooLarge *bool
 	// secrets collects the values of the secret arguments.
 	secrets *[]string
 }
@@ -692,7 +686,10 @@ func (r reducer) text(name, s string) any {
 	if r.mode == ArgumentsFull {
 		if len(s) > fullTotal {
 			// It cannot be kept whole, and is not searched for the sake
-			// of a size.
+			// of a size. The call has more than this mode keeps.
+			if r.tooLarge != nil {
+				*r.tooLarge = true
+			}
 			return sizeOf(s)
 		}
 		return r.scrubbed(s, func(t string) string {
@@ -725,16 +722,9 @@ func (r reducer) text(name, s string) any {
 	}
 	kept := r.scrubbed(s, func(t string) string {
 		if isURL {
-			// A URL says what the call was about however long its path
-			// is. Longer than a label it is kept only in the shape the
-			// rules clean whole — see plainURL — and as far as the URL
-			// of a request is kept.
 			t = redact.URLArgument(t)
-			long := !r.shortURLs && plain(t, summaryURL) && plainURL.MatchString(t)
-			if !long && !label(t) {
-				return ""
-			}
-		} else if !label(t) {
+		}
+		if !label(t) {
 			return ""
 		}
 		return redact.Scrub(t)
@@ -752,26 +742,8 @@ const maxURLArgument = 16 * 1024
 // label reports whether a text is short enough and plain enough to be a
 // name, an ID, a subject — something that says what the call was about —
 // rather than something that was written.
-func label(s string) bool { return plain(s, summaryString) }
-
-// summaryURL is the longest URL or path the summary keeps: the length a
-// URL of an operation is kept to.
-const summaryURL = 1024
-
-// plainURL is the shape of a URL or a path that the rules clean whole, as
-// redact.URLArgument leaves it: http or https or no scheme, a host, a path
-// of segments made of letters, digits and "._~%@+-", a query whose values
-// are replaced, a plain fragment. What a text under a URL name holds
-// besides — a second URL inside the path, a data URL, parameters behind a
-// semicolon, a query without its "?", a sentence — is not of this shape,
-// and longer than a label it is recorded as its size.
-var plainURL = regexp.MustCompile(`^(?:https?://[A-Za-z0-9.-]+(?::[0-9]+)?)?(?:/?[A-Za-z0-9._~%@+-]+)*/?` +
-	`(?:\?[A-Za-z0-9._~%\[\]-]+(?:=REDACTED)?(?:&[A-Za-z0-9._~%\[\]-]+(?:=REDACTED)?)*)?(?:#[A-Za-z0-9._~%/+-]*)?$`)
-
-// plain reports whether a text of at most max bytes holds nothing but
-// printable characters.
-func plain(s string, max int) bool {
-	if len(s) > max {
+func label(s string) bool {
+	if len(s) > summaryString {
 		return false
 	}
 	for _, r := range s {

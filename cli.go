@@ -478,9 +478,8 @@ func argumentsView(raw json.RawMessage, indent bool) string {
 
 // argumentLine renders the argument summary of a call on one line, cut to
 // max characters: name=value pairs, the short ones first and by name among
-// those of one length. What names a call — a method, an ID, a path — is
-// short; what was written — a body, a text — is long, and in a line that
-// began with it nothing else would be left to read.
+// those of one length. A line in the order of the names began with the
+// body of a call recorded in full, and nothing else was left to read.
 func argumentLine(raw json.RawMessage, max int) string {
 	if len(raw) == 0 {
 		return ""
