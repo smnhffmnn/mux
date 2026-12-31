@@ -12,7 +12,8 @@
   --border: #e2e4e9;
   --border-strong: #d1d5db;
   --text: #1a1d23;
-  --text-secondary: #6b7280;
+  /* 4.5:1 on every surface above, the inset one included. */
+  --text-secondary: #646b79;
   --text-muted: #9ca3af;
   --accent: #3b82f6;
   --accent-hover: #2563eb;
@@ -22,6 +23,12 @@
   --yellow-bg: #fffbeb;
   --red: #ef4444;
   --red-bg: #fef2f2;
+  /* The status colours as text: on a light surface the ones above are for
+     dots and borders, and too light to read at small sizes (4.5:1 needed). */
+  --green-text: #047857;
+  --yellow-text: #a14a08;
+  --red-text: #b91c1c;
+  --accent-text: #1d4ed8;
   --shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
   --shadow-lg: 0 4px 12px rgba(0, 0, 0, 0.08);
   --radius: 8px;
@@ -47,6 +54,10 @@
     --yellow-bg: rgba(251, 191, 36, 0.1);
     --red: #f87171;
     --red-bg: rgba(248, 113, 113, 0.1);
+    --green-text: #34d399;
+    --yellow-text: #fbbf24;
+    --red-text: #f87171;
+    --accent-text: #60a5fa;
     --shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
     --shadow-lg: 0 4px 12px rgba(0, 0, 0, 0.4);
   }

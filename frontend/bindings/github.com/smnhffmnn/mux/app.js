@@ -62,6 +62,31 @@ export function DeleteTunnel(name) {
 }
 
 /**
+ * GetActivity returns the calls for the Activity view. An error means the
+ * journal could not be read: the view says so instead of showing a list that
+ * looks empty.
+ * @param {$models.ActivityQuery} q
+ * @returns {$CancellablePromise<$models.ActivityPage>}
+ */
+export function GetActivity(q) {
+    return $Call.ByID(698369262, q).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType4($result);
+    }));
+}
+
+/**
+ * GetActivityCall returns one call in full, or nil when there is none with
+ * that ID.
+ * @param {string} id
+ * @returns {$CancellablePromise<$models.ActivityDetail | null>}
+ */
+export function GetActivityCall(id) {
+    return $Call.ByID(462804530, id).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType6($result);
+    }));
+}
+
+/**
  * GetConnection returns a single connection's info.
  * @param {string} name
  * @returns {$CancellablePromise<$models.ConnInfo | null>}
@@ -78,7 +103,7 @@ export function GetConnection(name) {
  */
 export function GetConnectionTypes() {
     return $Call.ByID(3128475076).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType5($result);
+        return $$createType8($result);
     }));
 }
 
@@ -89,7 +114,19 @@ export function GetConnectionTypes() {
  */
 export function GetDeviceAuthStatus(name) {
     return $Call.ByID(2894075289, name).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType7($result);
+        return $$createType10($result);
+    }));
+}
+
+/**
+ * GetLog returns the newest records of the diagnostic log, newest first. An
+ * error means the log could not be read.
+ * @param {$models.LogQuery} q
+ * @returns {$CancellablePromise<$models.LogLine[]>}
+ */
+export function GetLog(q) {
+    return $Call.ByID(2335153215, q).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType12($result);
     }));
 }
 
@@ -100,7 +137,7 @@ export function GetDeviceAuthStatus(name) {
  */
 export function GetOAuthStatus(name) {
     return $Call.ByID(2332662096, name).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType9($result);
+        return $$createType14($result);
     }));
 }
 
@@ -110,7 +147,7 @@ export function GetOAuthStatus(name) {
  */
 export function GetPageData() {
     return $Call.ByID(1840415772).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType10($result);
+        return $$createType15($result);
     }));
 }
 
@@ -120,7 +157,7 @@ export function GetPageData() {
  */
 export function GetServerInfo() {
     return $Call.ByID(3742070776).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType11($result);
+        return $$createType16($result);
     }));
 }
 
@@ -181,7 +218,7 @@ export function SaveTunnel(name, fields) {
  */
 export function SelfUpdate() {
     return $Call.ByID(1021619070).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType13($result);
+        return $$createType18($result);
     }));
 }
 
@@ -193,7 +230,7 @@ export function SelfUpdate() {
  */
 export function SetupProvisioning(endpoint, token) {
     return $Call.ByID(2608126119, endpoint, token).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType15($result);
+        return $$createType20($result);
     }));
 }
 
@@ -204,7 +241,7 @@ export function SetupProvisioning(endpoint, token) {
  */
 export function StartDeviceAuth(name) {
     return $Call.ByID(1416470487, name).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType17($result);
+        return $$createType22($result);
     }));
 }
 
@@ -215,7 +252,7 @@ export function StartDeviceAuth(name) {
  */
 export function StartOAuth(name) {
     return $Call.ByID(3241741926, name).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType19($result);
+        return $$createType24($result);
     }));
 }
 
@@ -225,7 +262,7 @@ export function StartOAuth(name) {
  */
 export function SyncProvisioning() {
     return $Call.ByID(1051342171).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType20($result);
+        return $$createType25($result);
     }));
 }
 
@@ -236,7 +273,7 @@ export function SyncProvisioning() {
  */
 export function TestConnection(name) {
     return $Call.ByID(1257240193, name).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType22($result);
+        return $$createType27($result);
     }));
 }
 
@@ -249,7 +286,7 @@ export function TestConnection(name) {
  */
 export function TunnelLookup(tunnelName, hostname) {
     return $Call.ByID(2446815833, tunnelName, hostname).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType22($result);
+        return $$createType27($result);
     }));
 }
 
@@ -267,22 +304,27 @@ const $$createType0 = $models.ConnInfo.createFrom;
 const $$createType1 = $Create.Nullable($$createType0);
 const $$createType2 = $models.TunnelInfo.createFrom;
 const $$createType3 = $Create.Nullable($$createType2);
-const $$createType4 = $models.TypeListEntry.createFrom;
-const $$createType5 = $Create.Array($$createType4);
-const $$createType6 = $models.DeviceAuthStatus.createFrom;
-const $$createType7 = $Create.Nullable($$createType6);
-const $$createType8 = $models.OAuthStatus.createFrom;
-const $$createType9 = $Create.Nullable($$createType8);
-const $$createType10 = $models.PageData.createFrom;
-const $$createType11 = $models.ServerInfo.createFrom;
-const $$createType12 = $models.UpdateResult.createFrom;
-const $$createType13 = $Create.Nullable($$createType12);
-const $$createType14 = $models.ProvisioningInfo.createFrom;
-const $$createType15 = $Create.Nullable($$createType14);
-const $$createType16 = $models.DeviceAuthStart.createFrom;
-const $$createType17 = $Create.Nullable($$createType16);
-const $$createType18 = $models.OAuthStartResult.createFrom;
-const $$createType19 = $Create.Nullable($$createType18);
-const $$createType20 = $Create.Nullable($$createType10);
-const $$createType21 = $models.TestResult.createFrom;
+const $$createType4 = $models.ActivityPage.createFrom;
+const $$createType5 = $models.ActivityDetail.createFrom;
+const $$createType6 = $Create.Nullable($$createType5);
+const $$createType7 = $models.TypeListEntry.createFrom;
+const $$createType8 = $Create.Array($$createType7);
+const $$createType9 = $models.DeviceAuthStatus.createFrom;
+const $$createType10 = $Create.Nullable($$createType9);
+const $$createType11 = $models.LogLine.createFrom;
+const $$createType12 = $Create.Array($$createType11);
+const $$createType13 = $models.OAuthStatus.createFrom;
+const $$createType14 = $Create.Nullable($$createType13);
+const $$createType15 = $models.PageData.createFrom;
+const $$createType16 = $models.ServerInfo.createFrom;
+const $$createType17 = $models.UpdateResult.createFrom;
+const $$createType18 = $Create.Nullable($$createType17);
+const $$createType19 = $models.ProvisioningInfo.createFrom;
+const $$createType20 = $Create.Nullable($$createType19);
+const $$createType21 = $models.DeviceAuthStart.createFrom;
 const $$createType22 = $Create.Nullable($$createType21);
+const $$createType23 = $models.OAuthStartResult.createFrom;
+const $$createType24 = $Create.Nullable($$createType23);
+const $$createType25 = $Create.Nullable($$createType15);
+const $$createType26 = $models.TestResult.createFrom;
+const $$createType27 = $Create.Nullable($$createType26);

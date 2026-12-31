@@ -7,6 +7,550 @@
 import { Create as $Create } from "@wailsio/runtime";
 
 /**
+ * ActivityCall is one row of the Activity view.
+ */
+export class ActivityCall {
+    /**
+     * Creates a new ActivityCall instance.
+     * @param {Partial<ActivityCall>} [$$source = {}] - The source object to create the ActivityCall.
+     */
+    constructor($$source = {}) {
+        if (!("id" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["id"] = "";
+        }
+        if (!("time" in $$source)) {
+            /**
+             * RFC 3339
+             * @member
+             * @type {string}
+             */
+            this["time"] = "";
+        }
+        if (!("tool" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["tool"] = "";
+        }
+        if (!("connection" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["connection"] = "";
+        }
+        if (!("connectionType" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["connectionType"] = "";
+        }
+        if (!("access" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["access"] = "";
+        }
+        if (!("client" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["client"] = "";
+        }
+        if (!("outcome" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["outcome"] = "";
+        }
+        if (!("refusal" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["refusal"] = "";
+        }
+        if (!("error" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["error"] = "";
+        }
+        if (!("durationMs" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["durationMs"] = 0;
+        }
+        if (!("running" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["running"] = false;
+        }
+        if (!("arguments" in $$source)) {
+            /**
+             * Arguments is the argument summary on one line.
+             * @member
+             * @type {string}
+             */
+            this["arguments"] = "";
+        }
+        if (!("upstreamErrors" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["upstreamErrors"] = 0;
+        }
+        if (!("origin" in $$source)) {
+            /**
+             * Origin is "mux" for something mux did on its own; Tool is then empty
+             * and Name says what it was.
+             * @member
+             * @type {string}
+             */
+            this["origin"] = "";
+        }
+        if (!("name" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["name"] = "";
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new ActivityCall instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {ActivityCall}
+     */
+    static createFrom($$source = {}) {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new ActivityCall(/** @type {Partial<ActivityCall>} */($$parsedSource));
+    }
+}
+
+/**
+ * ActivityDetail is one call in full.
+ */
+export class ActivityDetail {
+    /**
+     * Creates a new ActivityDetail instance.
+     * @param {Partial<ActivityDetail>} [$$source = {}] - The source object to create the ActivityDetail.
+     */
+    constructor($$source = {}) {
+        if (!("call" in $$source)) {
+            /**
+             * @member
+             * @type {ActivityCall}
+             */
+            this["call"] = (new ActivityCall());
+        }
+        if (!("argumentsJson" in $$source)) {
+            /**
+             * ArgumentsJSON is the argument summary as an indented JSON document.
+             * @member
+             * @type {string}
+             */
+            this["argumentsJson"] = "";
+        }
+        if (!("hasResult" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["hasResult"] = false;
+        }
+        if (!("resultBytes" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["resultBytes"] = 0;
+        }
+        if (!("resultTruncated" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["resultTruncated"] = false;
+        }
+        if (!("traceId" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["traceId"] = "";
+        }
+        if (!("parentSpanId" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["parentSpanId"] = "";
+        }
+        if (!("session" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["session"] = "";
+        }
+        if (!("pid" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["pid"] = 0;
+        }
+        if (!("operations" in $$source)) {
+            /**
+             * @member
+             * @type {ActivityOperation[]}
+             */
+            this["operations"] = [];
+        }
+        if (!("operationsDropped" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["operationsDropped"] = 0;
+        }
+        if (!("log" in $$source)) {
+            /**
+             * Log holds the log records written during the call, oldest first.
+             * @member
+             * @type {LogLine[]}
+             */
+            this["log"] = [];
+        }
+        if (!("error" in $$source)) {
+            /**
+             * Error says why the call could not be read; everything else is empty
+             * then. A call that is not in the journal any more is no error: for it
+             * there is no detail at all.
+             * @member
+             * @type {string}
+             */
+            this["error"] = "";
+        }
+        if (!("logError" in $$source)) {
+            /**
+             * LogError says why the log could not be read.
+             * @member
+             * @type {string}
+             */
+            this["logError"] = "";
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new ActivityDetail instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {ActivityDetail}
+     */
+    static createFrom($$source = {}) {
+        const $$createField0_0 = $$createType0;
+        const $$createField9_0 = $$createType2;
+        const $$createField11_0 = $$createType4;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("call" in $$parsedSource) {
+            $$parsedSource["call"] = $$createField0_0($$parsedSource["call"]);
+        }
+        if ("operations" in $$parsedSource) {
+            $$parsedSource["operations"] = $$createField9_0($$parsedSource["operations"]);
+        }
+        if ("log" in $$parsedSource) {
+            $$parsedSource["log"] = $$createField11_0($$parsedSource["log"]);
+        }
+        return new ActivityDetail(/** @type {Partial<ActivityDetail>} */($$parsedSource));
+    }
+}
+
+/**
+ * ActivityOperation is one operation of a call.
+ */
+export class ActivityOperation {
+    /**
+     * Creates a new ActivityOperation instance.
+     * @param {Partial<ActivityOperation>} [$$source = {}] - The source object to create the ActivityOperation.
+     */
+    constructor($$source = {}) {
+        if (!("kind" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["kind"] = "";
+        }
+        if (!("name" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["name"] = "";
+        }
+        if (!("target" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["target"] = "";
+        }
+        if (!("detail" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["detail"] = "";
+        }
+        if (!("error" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["error"] = "";
+        }
+        if (!("refused" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["refused"] = "";
+        }
+        if (!("offsetMs" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["offsetMs"] = 0;
+        }
+        if (!("durationMs" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["durationMs"] = 0;
+        }
+        if (!("status" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["status"] = 0;
+        }
+        if (!("hasExit" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["hasExit"] = false;
+        }
+        if (!("exitCode" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["exitCode"] = 0;
+        }
+        if (!("bytes" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["bytes"] = 0;
+        }
+        if (!("stderrBytes" in $$source)) {
+            /**
+             * StderrBytes is what a remote command wrote to stderr.
+             * @member
+             * @type {number}
+             */
+            this["stderrBytes"] = 0;
+        }
+        if (!("hasRows" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["hasRows"] = false;
+        }
+        if (!("rows" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["rows"] = 0;
+        }
+        if (!("failed" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["failed"] = false;
+        }
+        if (!("unfinished" in $$source)) {
+            /**
+             * Unfinished marks an operation that was still under way when the call
+             * ended or was interrupted.
+             * @member
+             * @type {boolean}
+             */
+            this["unfinished"] = false;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new ActivityOperation instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {ActivityOperation}
+     */
+    static createFrom($$source = {}) {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new ActivityOperation(/** @type {Partial<ActivityOperation>} */($$parsedSource));
+    }
+}
+
+/**
+ * ActivityPage is what the Activity view shows.
+ */
+export class ActivityPage {
+    /**
+     * Creates a new ActivityPage instance.
+     * @param {Partial<ActivityPage>} [$$source = {}] - The source object to create the ActivityPage.
+     */
+    constructor($$source = {}) {
+        if (!("running" in $$source)) {
+            /**
+             * Running lists the calls in progress in this instance, oldest first.
+             * @member
+             * @type {ActivityCall[]}
+             */
+            this["running"] = [];
+        }
+        if (!("calls" in $$source)) {
+            /**
+             * Calls lists the calls that have ended, newest first.
+             * @member
+             * @type {ActivityCall[]}
+             */
+            this["calls"] = [];
+        }
+        if (!("journalPath" in $$source)) {
+            /**
+             * JournalPath is the file behind the list, "" when the journal is kept
+             * in memory only.
+             * @member
+             * @type {string}
+             */
+            this["journalPath"] = "";
+        }
+        if (!("export" in $$source)) {
+            /**
+             * Export names the collector records are exported to, "" for none.
+             * @member
+             * @type {string}
+             */
+            this["export"] = "";
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new ActivityPage instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {ActivityPage}
+     */
+    static createFrom($$source = {}) {
+        const $$createField0_0 = $$createType5;
+        const $$createField1_0 = $$createType5;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("running" in $$parsedSource) {
+            $$parsedSource["running"] = $$createField0_0($$parsedSource["running"]);
+        }
+        if ("calls" in $$parsedSource) {
+            $$parsedSource["calls"] = $$createField1_0($$parsedSource["calls"]);
+        }
+        return new ActivityPage(/** @type {Partial<ActivityPage>} */($$parsedSource));
+    }
+}
+
+/**
+ * ActivityQuery selects the calls of the Activity view.
+ */
+export class ActivityQuery {
+    /**
+     * Creates a new ActivityQuery instance.
+     * @param {Partial<ActivityQuery>} [$$source = {}] - The source object to create the ActivityQuery.
+     */
+    constructor($$source = {}) {
+        if (!("connection" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["connection"] = "";
+        }
+        if (!("errors" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["errors"] = false;
+        }
+        if (!("writes" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["writes"] = false;
+        }
+        if (!("limit" in $$source)) {
+            /**
+             * Limit is how many ended calls to return; 0 means the default.
+             * @member
+             * @type {number}
+             */
+            this["limit"] = 0;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new ActivityQuery instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {ActivityQuery}
+     */
+    static createFrom($$source = {}) {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new ActivityQuery(/** @type {Partial<ActivityQuery>} */($$parsedSource));
+    }
+}
+
+/**
  * ConnInfo describes a connection with its current field values.
  */
 export class ConnInfo {
@@ -137,7 +681,7 @@ export class ConnInfo {
      * @returns {ConnInfo}
      */
     static createFrom($$source = {}) {
-        const $$createField15_0 = $$createType1;
+        const $$createField15_0 = $$createType7;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("fields" in $$parsedSource) {
             $$parsedSource["fields"] = $$createField15_0($$parsedSource["fields"]);
@@ -310,6 +854,179 @@ export class FieldInfo {
 }
 
 /**
+ * LogAttr is one attribute of a log record, rendered as text.
+ */
+export class LogAttr {
+    /**
+     * Creates a new LogAttr instance.
+     * @param {Partial<LogAttr>} [$$source = {}] - The source object to create the LogAttr.
+     */
+    constructor($$source = {}) {
+        if (!("key" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["key"] = "";
+        }
+        if (!("value" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["value"] = "";
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new LogAttr instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {LogAttr}
+     */
+    static createFrom($$source = {}) {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new LogAttr(/** @type {Partial<LogAttr>} */($$parsedSource));
+    }
+}
+
+/**
+ * LogLine is one record of the diagnostic log.
+ */
+export class LogLine {
+    /**
+     * Creates a new LogLine instance.
+     * @param {Partial<LogLine>} [$$source = {}] - The source object to create the LogLine.
+     */
+    constructor($$source = {}) {
+        if (!("time" in $$source)) {
+            /**
+             * RFC 3339
+             * @member
+             * @type {string}
+             */
+            this["time"] = "";
+        }
+        if (!("level" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["level"] = "";
+        }
+        if (!("component" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["component"] = "";
+        }
+        if (!("message" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["message"] = "";
+        }
+        if (!("attrs" in $$source)) {
+            /**
+             * @member
+             * @type {LogAttr[]}
+             */
+            this["attrs"] = [];
+        }
+        if (!("call" in $$source)) {
+            /**
+             * Call is the ID of the tool call the record was written during.
+             * @member
+             * @type {string}
+             */
+            this["call"] = "";
+        }
+        if (!("pid" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["pid"] = 0;
+        }
+        if (!("foreign" in $$source)) {
+            /**
+             * Foreign is set for a line of the file that is not a record: the line
+             * as it stands.
+             * @member
+             * @type {string}
+             */
+            this["foreign"] = "";
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new LogLine instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {LogLine}
+     */
+    static createFrom($$source = {}) {
+        const $$createField4_0 = $$createType9;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("attrs" in $$parsedSource) {
+            $$parsedSource["attrs"] = $$createField4_0($$parsedSource["attrs"]);
+        }
+        return new LogLine(/** @type {Partial<LogLine>} */($$parsedSource));
+    }
+}
+
+/**
+ * LogQuery selects the records of the Log view.
+ */
+export class LogQuery {
+    /**
+     * Creates a new LogQuery instance.
+     * @param {Partial<LogQuery>} [$$source = {}] - The source object to create the LogQuery.
+     */
+    constructor($$source = {}) {
+        if (!("level" in $$source)) {
+            /**
+             * Level is the lowest level shown: debug, info, warn or error.
+             * @member
+             * @type {string}
+             */
+            this["level"] = "";
+        }
+        if (!("component" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["component"] = "";
+        }
+        if (!("limit" in $$source)) {
+            /**
+             * Limit is how many records to return; 0 means the default.
+             * @member
+             * @type {number}
+             */
+            this["limit"] = 0;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new LogQuery instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {LogQuery}
+     */
+    static createFrom($$source = {}) {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new LogQuery(/** @type {Partial<LogQuery>} */($$parsedSource));
+    }
+}
+
+/**
  * OAuthStartResult is returned by StartOAuth().
  */
 export class OAuthStartResult {
@@ -432,11 +1149,11 @@ export class PageData {
      * @returns {PageData}
      */
     static createFrom($$source = {}) {
-        const $$createField0_0 = $$createType2;
-        const $$createField1_0 = $$createType3;
-        const $$createField2_0 = $$createType5;
-        const $$createField3_0 = $$createType7;
-        const $$createField4_0 = $$createType9;
+        const $$createField0_0 = $$createType10;
+        const $$createField1_0 = $$createType11;
+        const $$createField2_0 = $$createType13;
+        const $$createField3_0 = $$createType15;
+        const $$createField4_0 = $$createType17;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("server" in $$parsedSource) {
             $$parsedSource["server"] = $$createField0_0($$parsedSource["server"]);
@@ -584,7 +1301,7 @@ export class ProvisioningInfo {
      * @returns {ProvisioningInfo}
      */
     static createFrom($$source = {}) {
-        const $$createField1_0 = $$createType11;
+        const $$createField1_0 = $$createType19;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("endpoints" in $$parsedSource) {
             $$parsedSource["endpoints"] = $$createField1_0($$parsedSource["endpoints"]);
@@ -1392,15 +2109,23 @@ export class UpdateResult {
 }
 
 // Private type creation functions
-const $$createType0 = FieldInfo.createFrom;
-const $$createType1 = $Create.Array($$createType0);
-const $$createType2 = ServerInfo.createFrom;
-const $$createType3 = ProvisioningInfo.createFrom;
-const $$createType4 = TunnelInfo.createFrom;
-const $$createType5 = $Create.Array($$createType4);
-const $$createType6 = ConnInfo.createFrom;
+const $$createType0 = ActivityCall.createFrom;
+const $$createType1 = ActivityOperation.createFrom;
+const $$createType2 = $Create.Array($$createType1);
+const $$createType3 = LogLine.createFrom;
+const $$createType4 = $Create.Array($$createType3);
+const $$createType5 = $Create.Array($$createType0);
+const $$createType6 = FieldInfo.createFrom;
 const $$createType7 = $Create.Array($$createType6);
-const $$createType8 = TypeListEntry.createFrom;
+const $$createType8 = LogAttr.createFrom;
 const $$createType9 = $Create.Array($$createType8);
-const $$createType10 = ProvisioningEndpointInfo.createFrom;
-const $$createType11 = $Create.Array($$createType10);
+const $$createType10 = ServerInfo.createFrom;
+const $$createType11 = ProvisioningInfo.createFrom;
+const $$createType12 = TunnelInfo.createFrom;
+const $$createType13 = $Create.Array($$createType12);
+const $$createType14 = ConnInfo.createFrom;
+const $$createType15 = $Create.Array($$createType14);
+const $$createType16 = TypeListEntry.createFrom;
+const $$createType17 = $Create.Array($$createType16);
+const $$createType18 = ProvisioningEndpointInfo.createFrom;
+const $$createType19 = $Create.Array($$createType18);

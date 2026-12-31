@@ -8,10 +8,18 @@ export {
 };
 
 export {
+    ActivityCall,
+    ActivityDetail,
+    ActivityOperation,
+    ActivityPage,
+    ActivityQuery,
     ConnInfo,
     DeviceAuthStart,
     DeviceAuthStatus,
     FieldInfo,
+    LogAttr,
+    LogLine,
+    LogQuery,
     OAuthStartResult,
     OAuthStatus,
     PageData,
