@@ -161,7 +161,9 @@ func summarizeArguments(raw any, info ToolInfo) (summary string, secrets []strin
 	if len(args) == 0 {
 		return "", nil
 	}
-	r := reducer{info: info, mode: currentArgumentsMode(), secrets: &secrets}
+	// tooLarge: an argument alone was more than full mode keeps of a call.
+	var tooLarge bool
+	r := reducer{info: info, mode: currentArgumentsMode(), secrets: &secrets, tooLarge: &tooLarge}
 	// The values of the secret arguments are collected in every mode, in a
 	// walk of their own: the summary stops at a depth, at a count and at
 	// whatever is content, and a password is no less one for standing in
@@ -206,7 +208,7 @@ func summarizeArguments(raw any, info ToolInfo) (summary string, secrets []strin
 	if err != nil {
 		return "", secrets
 	}
-	if r.mode == ArgumentsFull && len(out) > fullTotal {
+	if r.mode == ArgumentsFull && (len(out) > fullTotal || tooLarge) {
 		// Too much to keep in full. The summary of the same call is the
 		// next best thing: it still says who a mail went to and what it
 		// was about, where sizes alone would not.
@@ -216,6 +218,11 @@ func summarizeArguments(raw any, info ToolInfo) (summary string, secrets []strin
 		}
 	}
 	limit := summaryTotal
+	if r.mode == ArgumentsFull {
+		// What was passed is kept up to the limit of this mode, not up to
+		// that of a summary.
+		limit = fullTotal
+	}
 	if len(out) > limit {
 		// Still too large: many arguments, or wide lists. Keep the names
 		// and the sizes — as many as fit — and say that this is what
@@ -263,6 +270,9 @@ func marshalPlain(v any) ([]byte, error) {
 type reducer struct {
 	info ToolInfo
 	mode string
+	// tooLarge is set when one argument alone is more than full mode
+	// keeps of a call: the call is then recorded as its summary.
+	tooLarge *bool
 	// secrets collects the values of the secret arguments.
 	secrets *[]string
 }
@@ -676,7 +686,10 @@ func (r reducer) text(name, s string) any {
 	if r.mode == ArgumentsFull {
 		if len(s) > fullTotal {
 			// It cannot be kept whole, and is not searched for the sake
-			// of a size.
+			// of a size. The call has more than this mode keeps.
+			if r.tooLarge != nil {
+				*r.tooLarge = true
+			}
 			return sizeOf(s)
 		}
 		return r.scrubbed(s, func(t string) string {

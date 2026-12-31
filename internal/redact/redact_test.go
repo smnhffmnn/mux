@@ -334,12 +334,24 @@ func TestALongTextIsNotSearchedToItsEnd(t *testing.T) {
 	long := "mysql -p" + S + " " + strings.Repeat("x=1 y:2 --flag value 'quoted' ", 1<<20)
 	start := time.Now()
 	out := Command(long)
-	if took := time.Since(start); took > 2*time.Second {
+	if took := time.Since(start); took > scanLimit() {
 		t.Errorf("a command of %d MB took %s", len(long)>>20, took)
 	}
 	if strings.Contains(out, S) || len(out) > maxCommand+8 {
 		t.Errorf("result: %d bytes, secret kept: %v", len(out), strings.Contains(out, S))
 	}
+}
+
+// scanLimit is how long one scan may take in the tests that watch what a
+// text costs. A scan that costs its length takes a fraction of a second at
+// their sizes; one that runs a pattern for every character, far longer than
+// either limit. Under the race detector the same scans took up to thirteen
+// seconds on a busy machine, so the limit stands further out there.
+func scanLimit() time.Duration {
+	if raceDetector {
+		return 30 * time.Second
+	}
+	return 2 * time.Second
 }
 
 // gone fails for every text that still holds its credential after Scrub.
@@ -835,6 +847,7 @@ func TestNameOrProgram(t *testing.T) {
 // error text of 64 KB without a blank in it, or one built of the pieces the
 // scanner looks for, is scrubbed before the agent has its answer.
 func TestScrubCostsTheLengthOfTheText(t *testing.T) {
+	limit := scanLimit()
 	seen := map[string]bool{}
 	for _, unit := range []string{
 		"a:", "a=", "?a=", "/usr/lib/x.jar:", "password=", `"token":"`, "'", `\"`, "--token ", "x-api-key: ", "mysql -p'",
@@ -849,7 +862,7 @@ func TestScrubCostsTheLengthOfTheText(t *testing.T) {
 		in := strings.Repeat(unit, maxScrub/len(unit))
 		start := time.Now()
 		Command(in)
-		if d := time.Since(start); d > 2*time.Second {
+		if d := time.Since(start); d > limit {
 			t.Errorf("%d bytes of %q took %v", len(in), unit, d)
 		}
 	}

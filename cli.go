@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/smnhffmnn/mux/internal/activity"
 	"github.com/smnhffmnn/mux/internal/config"
@@ -457,8 +458,28 @@ func formatDuration(ms int64) string {
 	}
 }
 
-// argumentLine renders the argument summary of a call on one line:
-// name=value pairs in the order of their names, cut to max characters.
+// argumentsView is what the view of one call shows of its arguments: the
+// document as recorded — indented for the desktop app — or, where only the
+// names were recorded, the names as the list of calls shows them.
+func argumentsView(raw json.RawMessage, indent bool) string {
+	var names []string
+	if json.Unmarshal(raw, &names) == nil {
+		return printable(argumentLine(raw, 4096))
+	}
+	if !indent {
+		return string(raw)
+	}
+	var doc any
+	if json.Unmarshal(raw, &doc) != nil {
+		return ""
+	}
+	return jsonLine(doc, true)
+}
+
+// argumentLine renders the argument summary of a call on one line, cut to
+// max characters: name=value pairs, the short ones first and by name among
+// those of one length. A line in the order of the names began with the
+// body of a call recorded in full, and nothing else was left to read.
 func argumentLine(raw json.RawMessage, max int) string {
 	if len(raw) == 0 {
 		return ""
@@ -483,11 +504,8 @@ func argumentLine(raw json.RawMessage, max int) string {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	var b strings.Builder
+	pairs := make([]string, 0, len(names))
 	for _, name := range names {
-		if b.Len() > 0 {
-			b.WriteByte(' ')
-		}
 		value := string(args[name])
 		var s string
 		if json.Unmarshal(args[name], &s) == nil {
@@ -502,9 +520,12 @@ func argumentLine(raw json.RawMessage, max int) string {
 		if !plainWord(name) {
 			name = strconv.Quote(name)
 		}
-		b.WriteString(name + "=" + value)
+		pairs = append(pairs, name+"="+value)
 	}
-	return cutLine(b.String(), max)
+	sort.SliceStable(pairs, func(i, j int) bool {
+		return utf8.RuneCountInString(pairs[i]) < utf8.RuneCountInString(pairs[j])
+	})
+	return cutLine(strings.Join(pairs, " "), max)
 }
 
 // plainWord reports whether a text can stand in the argument line as it is:
@@ -595,7 +616,7 @@ func (r *reader) showCall(journalPath, id string) int {
 	field("trace", rec.TraceID)
 	field("parent", rec.ParentSpanID)
 	if len(rec.Arguments) > 0 {
-		field("arguments", string(rec.Arguments))
+		field("arguments", argumentsView(rec.Arguments, false))
 	}
 	if rec.Result != nil {
 		result := fmt.Sprintf("%d bytes", rec.Result.Bytes)

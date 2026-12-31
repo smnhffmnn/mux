@@ -68,7 +68,9 @@ type ActivityCall struct {
 // ActivityDetail is one call in full.
 type ActivityDetail struct {
 	Call ActivityCall `json:"call"`
-	// ArgumentsJSON is the argument summary as an indented JSON document.
+	// ArgumentsJSON is the argument summary as an indented JSON document,
+	// or the names of the arguments on one line where only they were
+	// recorded.
 	ArgumentsJSON     string              `json:"argumentsJson"`
 	HasResult         bool                `json:"hasResult"`
 	ResultBytes       int64               `json:"resultBytes"`
@@ -210,10 +212,7 @@ func (a *App) GetActivityCall(id string) *ActivityDetail {
 		Log:               []LogLine{},
 	}
 	if len(r.Arguments) > 0 {
-		var doc any
-		if json.Unmarshal(r.Arguments, &doc) == nil {
-			d.ArgumentsJSON = jsonLine(doc, true)
-		}
+		d.ArgumentsJSON = argumentsView(r.Arguments, true)
 	}
 	if r.Result != nil {
 		d.HasResult, d.ResultBytes, d.ResultTruncated = true, r.Result.Bytes, r.Result.Truncated

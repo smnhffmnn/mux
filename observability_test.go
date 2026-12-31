@@ -349,8 +349,30 @@ func TestOutputCannotRepaintTheTerminal(t *testing.T) {
 	if got := printable("plain ünïcödé"); got != "plain ünïcödé" {
 		t.Errorf("printable changed ordinary text: %q", got)
 	}
-	if got := argumentLine(json.RawMessage(`{"b":"two words","a":1,"c":""}`), 100); got != `a=1 b="two words" c=""` {
+	if got := argumentLine(json.RawMessage(`{"b":"two words","a":1,"c":""}`), 100); got != `a=1 c="" b="two words"` {
 		t.Errorf("argumentLine = %q", got)
+	}
+	for _, indent := range []bool{false, true} {
+		if got := argumentsView(json.RawMessage(`["a","b c"]`), indent); got != `a "b c"` {
+			t.Errorf("argumentsView of names (indent %v) = %q", indent, got)
+		}
+	}
+	if got := argumentsView(json.RawMessage(`{"a":"b"}`), false); got != `{"a":"b"}` {
+		t.Errorf("argumentsView of a summary = %q", got)
+	}
+	if got := argumentsView(json.RawMessage(`{"a":"b"}`), true); got != "{\n  \"a\": \"b\"\n}" {
+		t.Errorf("argumentsView of a summary, indented = %q", got)
+	}
+	// Pairs of one length stand by name, and a length is counted in
+	// characters.
+	if got := argumentLine(json.RawMessage(`{"zzzz":"1","b":"22","a":"33","é":"éé"}`), 100); got != `a=33 b=22 é=éé zzzz=1` {
+		t.Errorf("argumentLine of pairs of one length = %q", got)
+	}
+	// What names the call stands in front of what was written, whatever
+	// the names are.
+	full := json.RawMessage(`{"body":"{\"state\": \"d5785bb3-9dbd-4c95-bcbb-0afd2f746995\"}","method":"PATCH","output_file":"blob","path":"/api/v1/items/7"}`)
+	if got := argumentLine(full, 60); !strings.HasPrefix(got, `method=PATCH output_file=blob path=/api/v1/items/7 body=`) {
+		t.Errorf("argumentLine of a call with a body = %q", got)
 	}
 	if got := argumentLine(json.RawMessage(`["a","b c"]`), 100); got != `a "b c"` {
 		t.Errorf("argumentLine of names = %q", got)
@@ -484,7 +506,7 @@ func TestDurationsDoNotRoundIntoTheNextUnit(t *testing.T) {
 func TestArgumentLineCannotBeForged(t *testing.T) {
 	raw := json.RawMessage(`{"tz=UTC  ← refused (policy): \"rm -rf /\" is on the deny list   ":1,"a":"x\" outcome=\"refused","z":"plain"}`)
 	got := argumentLine(raw, 300)
-	want := `a="x\" outcome=\"refused" "tz=UTC  ← refused (policy): \"rm -rf /\" is on the deny list   "=1 z=plain`
+	want := `z=plain a="x\" outcome=\"refused" "tz=UTC  ← refused (policy): \"rm -rf /\" is on the deny list   "=1`
 	if got != want {
 		t.Errorf("argumentLine\n got %s\nwant %s", got, want)
 	}

@@ -286,3 +286,65 @@ func TestTheDefaultRecordsNamesOnly(t *testing.T) {
 // The tests of this package look at what a call recorded and record in
 // summary unless they say otherwise, whatever order they run in.
 func init() { SetArgumentsMode(ArgumentsSummary) }
+
+// A text under a URL name is cleaned as a URL and kept like any other text:
+// up to the length of a label. A longer one is its size, whatever it holds —
+// the rules that clean a URL do not know every shape such an argument
+// takes, and the URL a call really requested is among its operations.
+func TestALongTextUnderAURLNameIsItsSize(t *testing.T) {
+	if err := SetArgumentsMode(ArgumentsSummary); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := summarizeArguments(map[string]any{"path": "/api/v1/items/7?fields=state&token=S3CRET"}, ToolInfo{})
+	if !strings.Contains(got, "/api/v1/items/7?fields=") || strings.Contains(got, "S3CRET") || strings.Contains(got, "=state") {
+		t.Errorf("a short path: %s", got)
+	}
+	filler := strings.Repeat("a", 130)
+	for name, value := range map[string]string{
+		"a plain path":                  "/api/v1/workspaces/demo/projects/" + filler + "/work-items/7/",
+		"a second URL inside the path":  "https://web.archive.org/web/20260102030405/https://deploy:hunter2S3@git.internal.example/platform/" + filler + "/README.md",
+		"a data URL":                    "data:application/json;base64," + strings.Repeat("aHVudGVyMlMz", 14),
+		"a query without its mark":      "account=jane&sig=0123456789abcdef0123456789abcdef&session=hunter2S3&filler=" + filler,
+		"a token as the whole query":    "https://newsletter.shop.example/en/account/" + filler + "/confirm?aHVudGVyMlMzaHVudGVyMlMzaHVudGVyMlMz==",
+		"a token in front of an @":      "https://files.example/by-address/" + filler + "/hunter2S30123456789abcdef@git.internal.example/x",
+		"parameters behind a semicolon": "/app/" + filler + ";jsessionid=hunter2S30123456789abcdef0123456789/x",
+		"a sentence":                    "my password is hunter2S3 and here are " + filler + " more characters",
+		"a path of Windows":             `C:\Users\jane\hunter2S3\` + filler,
+	} {
+		for _, argument := range []string{"path", "url", "link", "file_url"} {
+			got, _ := summarizeArguments(map[string]any{argument: value}, ToolInfo{})
+			if strings.Contains(got, "hunter2S3") || strings.Contains(got, "aHVudGVy") || strings.Contains(got, filler) || !strings.Contains(got, "characters)") {
+				t.Errorf("%s under %q: %.120s", name, argument, got)
+			}
+		}
+	}
+}
+
+// Full keeps what was passed up to its own limit: between the limit of a
+// summary and that of this mode nothing is reduced. A call with more — in
+// one argument or in several together — is recorded as its summary, which
+// still says what it was about.
+func TestFullKeepsArgumentsUpToItsOwnLimit(t *testing.T) {
+	t.Cleanup(func() { SetArgumentsMode(ArgumentsSummary) })
+	if err := SetArgumentsMode(ArgumentsFull); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{summaryTotal + 200, fullTotal - 200} {
+		body := strings.Repeat("lorem ipsum ", n/12)
+		got, _ := summarizeArguments(map[string]any{"subject": "Quarterly report", "body": body}, ToolInfo{})
+		if !strings.Contains(got, body) || !strings.Contains(got, "Quarterly report") {
+			t.Errorf("a body of %d bytes in full mode: %.120s", len(body), got)
+		}
+	}
+	text := func(n int) string { return strings.Repeat("lorem ipsum ", n/12) }
+	for name, args := range map[string]map[string]any{
+		"one argument over the limit":               {"subject": "Quarterly report", "body": text(fullTotal + 1200)},
+		"two arguments over the limit together":     {"subject": "Quarterly report", "body": text(9000), "text": text(9000)},
+		"one over the limit and one that would fit": {"subject": "Quarterly report", "body": text(fullTotal + 1200), "text": text(10000)},
+	} {
+		got, _ := summarizeArguments(args, ToolInfo{})
+		if strings.Contains(got, "lorem") || !strings.Contains(got, "Quarterly report") || !strings.Contains(got, "characters)") || len(got) > summaryTotal {
+			t.Errorf("%s, in full mode: %d bytes, %.160s", name, len(got), got)
+		}
+	}
+}
